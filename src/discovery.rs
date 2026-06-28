@@ -574,11 +574,13 @@ fn format_ahead_reason(
         .map(gix::Commit::message_raw_sloppy)
         .and_then(first_message_line);
     let commit = format_commit_for_reason(commit_id, subject.as_deref());
+    let branch_names = local_branch_names_containing_commit(repository, commit_id);
+    let branch_context = format_branch_context_for_reason(&branch_names);
 
     if has_no_remote_refs {
-        format!("local commit {commit} exists, but no remote refs were found")
+        format!("local commit {commit}{branch_context} exists, but no remote refs were found")
     } else {
-        format!("local commit {commit} is not reachable from any remote ref")
+        format!("local commit {commit}{branch_context} is not reachable from any remote ref")
     }
 }
 
@@ -586,6 +588,53 @@ fn format_commit_for_reason(commit_id: gix::ObjectId, subject: Option<&str>) -> 
     match subject {
         Some(subject) => format!("{commit_id} ({subject})"),
         None => commit_id.to_string(),
+    }
+}
+
+fn local_branch_names_containing_commit(
+    repository: &Repository,
+    commit_id: gix::ObjectId,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok(references) = repository.references() else {
+        return names;
+    };
+    let Ok(iter) = references.local_branches() else {
+        return names;
+    };
+
+    for reference in iter.flatten() {
+        let name = reference.name().shorten().to_str_lossy().into_owned();
+        let Ok(tip_id) = reference.into_fully_peeled_id() else {
+            continue;
+        };
+
+        if commit_is_reachable_from_tip(repository, commit_id, tip_id.detach()) {
+            names.push(name);
+        }
+    }
+
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn commit_is_reachable_from_tip(
+    repository: &Repository,
+    commit_id: gix::ObjectId,
+    tip_id: gix::ObjectId,
+) -> bool {
+    tip_id == commit_id
+        || repository
+            .merge_base(tip_id, commit_id)
+            .is_ok_and(|merge_base| merge_base.detach() == commit_id)
+}
+
+fn format_branch_context_for_reason(branch_names: &[String]) -> String {
+    match branch_names {
+        [] => String::new(),
+        [branch] => format!(" on branch {branch}"),
+        branches => format!(" on branches {}", branches.join(", ")),
     }
 }
 
@@ -1048,6 +1097,7 @@ mod tests {
     use super::WorkspaceField;
     use super::activity_output_fields;
     use super::first_message_line;
+    use super::format_branch_context_for_reason;
     use super::format_commit_for_reason;
     use super::format_human_duration;
     use super::format_relative_activity;
@@ -1479,6 +1529,19 @@ mod tests {
             Some("subject".to_owned())
         );
         assert_eq!(first_message_line("\n \n".into()), None);
+    }
+
+    #[test]
+    fn branch_context_names_matching_branches() {
+        assert_eq!(format_branch_context_for_reason(&[]), "");
+        assert_eq!(
+            format_branch_context_for_reason(&["main".to_owned()]),
+            " on branch main"
+        );
+        assert_eq!(
+            format_branch_context_for_reason(&["feature".to_owned(), "main".to_owned()]),
+            " on branches feature, main"
+        );
     }
 
     #[test]
