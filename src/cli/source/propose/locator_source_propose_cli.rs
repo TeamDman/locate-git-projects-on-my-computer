@@ -82,9 +82,16 @@ impl SourceProposeArgs {
     }
 
     /// # Errors
-    /// Returns an error when proposal validation or JSON serialization fails.
-    pub fn invoke(self) -> eyre::Result<()> {
-        println!("{}", facet_json::to_string_pretty(&self.proposal()?)?);
+    /// Returns an error when proposal validation, JSON serialization, output writing, or flushing fails.
+    pub fn invoke(self, cancellation: &teamy_cancellation::CancellationScope) -> eyre::Result<()> {
+        use std::io::Write;
+
+        let json = facet_json::to_string_pretty(&self.proposal()?)?;
+        let stdout = std::io::stdout();
+        let mut stdout = stdout.lock();
+        let mut writer = teamy_cancellation::CancellableWriter::new(&mut stdout, cancellation);
+        writeln!(writer, "{json}")?;
+        writer.flush()?;
         Ok(())
     }
 }

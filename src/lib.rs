@@ -1,6 +1,3 @@
-#![deny(clippy::disallowed_methods)]
-#![deny(clippy::disallowed_macros)]
-
 pub mod catalogue;
 pub mod cli;
 pub mod discovery;
@@ -14,6 +11,9 @@ use crate::cli::Cli;
 use chrono::DateTime;
 use chrono::Local;
 use chrono::Utc;
+use std::io::IsTerminal;
+use std::io::Write;
+use std::io::{self};
 use teamy_cancellation::CtrlCHandler;
 
 /// Version string components embedded by Cargo and the build script.
@@ -43,7 +43,7 @@ fn version() -> String {
 ///
 /// # Errors
 ///
-/// This function will return an error if `color_eyre` installation, CLI parsing, logging initialization, or command execution fails.
+/// This function will return an error if `color_eyre` installation, CLI parsing, logging initialization, cancellation setup, or command execution fails.
 ///
 /// # Panics
 ///
@@ -89,18 +89,36 @@ pub fn main() -> eyre::Result<()> {
             text,
             suggestion: Some(suggestion),
         }) => {
-            eprintln!("{text}");
-            eprintln!("{}", suggestion.render_pretty());
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "{text}");
+            let _ = writeln!(stderr, "{}", suggestion.render_pretty());
             std::process::exit(2);
         }
         Err(error) => figue::DriverOutcome::err(error).unwrap(),
     };
 
+    let _stop_after_duration_thread = cli
+        .global_args
+        .stop_after
+        .start_stop_after_duration_thread(cancellation_token.clone())?;
+
     // Initialize logging
     logging_init::init_logging(&cli.global_args, cancellation_token.clone())?;
 
-    // Invoke whatever command was requested
-    cli.invoke(cancellation_token.clone())?;
-    cancellation_token.bail_if_cancelled()?;
-    Ok(())
+    // Invoke whatever command was requested and render its output once at the top level
+    let requested_output_format = cli.global_args.output_format;
+    cancellation_token.with_scope(|cancellation| {
+        let stdout = io::stdout();
+        let output_is_terminal = stdout.is_terminal();
+        let output = cli.invoke(&cancellation, output_is_terminal)?;
+        cancellation.bail_if_cancelled()?;
+        output.emit_to(
+            &mut stdout.lock(),
+            requested_output_format,
+            output_is_terminal,
+            &cancellation,
+        )?;
+        cancellation.bail_if_cancelled()?;
+        Ok(())
+    })
 }

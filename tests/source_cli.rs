@@ -26,7 +26,7 @@ fn missing_proposal_root_is_a_usage_error_not_successful_help() {
         "https://github.com/example/project",
     ]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, Vec::<u8>::new());
     assert!(String::from_utf8_lossy(&output.stderr).contains("clone-root"));
 }
 
@@ -41,7 +41,7 @@ fn missing_proposal_url_is_a_usage_error_not_successful_help() {
         root.to_str().expect("fixture path"),
     ]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, Vec::<u8>::new());
     assert!(String::from_utf8_lossy(&output.stderr).contains("repo-url"));
 }
 

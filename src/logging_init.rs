@@ -2,10 +2,10 @@ use crate::cli::global_args::GlobalArgs;
 use chrono::Local;
 use eyre::bail;
 use std::fs::File;
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::Mutex;
 use teamy_cancellation::CancellationToken;
-use teamy_cancellation::StopAfterLayer;
 use tracing::debug;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Registry;
@@ -42,6 +42,13 @@ fn tracy_log_filter_directives() -> [&'static str; 7] {
     ]
 }
 
+fn report_logging_init_failure(error: &dyn std::fmt::Display) {
+    let message = format!(
+        "Failed to initialize tracing subscriber - are you running `cargo test`? If so, multiple test entrypoints may be running from the same process. https://github.com/tokio-rs/console/issues/505 : {error}\n"
+    );
+    let _ = std::io::stderr().write_all(message.as_bytes());
+}
+
 #[cfg(all(feature = "tracy", not(test)))]
 fn tracy_log_filter() -> eyre::Result<EnvFilter> {
     EnvFilter::builder()
@@ -76,8 +83,7 @@ pub fn init_logging(
     let subscriber = subscriber.with(
         global_args
             .stop_after
-            .as_ref()
-            .map(|stop_after| StopAfterLayer::new(stop_after, cancellation_token)),
+            .stop_after_span_layer(cancellation_token),
     );
 
     let json_log_path = match global_args.log_file.as_ref() {
@@ -102,12 +108,15 @@ pub fn init_logging(
                 .expect("failed to clone json log file handle")
         });
 
-        let json_layer = tracing_subscriber::fmt::layer()
-            .event_format(tracing_subscriber::fmt::format().json())
-            .with_file(true)
-            .with_target(false)
-            .with_line_number(true)
-            .with_writer(json_writer)
+        let diagnostics = teamy_tracing::Diagnostics::default();
+        let json_layer = teamy_tracing::json_layer(json_writer, diagnostics.clone())
+            .event_format(
+                teamy_tracing::FacetJson::default()
+                    .with_diagnostics(diagnostics)
+                    .with_file(true)
+                    .with_target(false)
+                    .with_line_number(true),
+            )
             .with_filter(default_log_filter(global_args)?);
         Some(json_layer)
     } else {
@@ -120,9 +129,7 @@ pub fn init_logging(
         subscriber.with(tracing_tracy::TracyLayer::default().with_filter(tracy_log_filter()?));
 
     if let Err(error) = subscriber.try_init() {
-        eprintln!(
-            "Failed to initialize tracing subscriber - are you running `cargo test`? If so, multiple test entrypoints may be running from the same process. https://github.com/tokio-rs/console/issues/505 : {error}"
-        );
+        report_logging_init_failure(&error);
         return Ok(());
     }
 

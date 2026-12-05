@@ -3,17 +3,24 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=src");
+    cargo_line("cargo:rerun-if-changed=build.rs");
+    cargo_line("cargo:rerun-if-changed=Cargo.toml");
+    cargo_line("cargo:rerun-if-changed=src");
     add_exe_resources();
     add_git_revision();
     add_build_unix_ms();
 }
 
+fn cargo_line(line: &str) {
+    use std::io::Write;
+
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{line}");
+}
+
 /// Embeds Windows resources (like application icon) into the executable.
 fn add_exe_resources() {
-    println!("cargo:rerun-if-changed=resources");
+    cargo_line("cargo:rerun-if-changed=resources");
 
     embed_resource::compile("resources/app.rc", embed_resource::NONE)
         .manifest_required()
@@ -26,20 +33,20 @@ fn add_exe_resources() {
 /// ```
 fn add_git_revision() {
     if let Some(head_path) = git_output(&["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={head_path}");
+        cargo_line(&format!("cargo:rerun-if-changed={head_path}"));
     }
 
     if let Some(head_ref) = git_output(&["symbolic-ref", "--quiet", "HEAD"])
         && let Some(head_ref_path) = git_output(&["rev-parse", "--git-path", &head_ref])
     {
-        println!("cargo:rerun-if-changed={head_ref_path}");
+        cargo_line(&format!("cargo:rerun-if-changed={head_ref_path}"));
     }
 
     // Try to get a short git revision; on failure, set to "unknown".
     let rev =
         git_output(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
 
-    println!("cargo:rustc-env=GIT_REVISION={rev}");
+    cargo_line(&format!("cargo:rustc-env=GIT_REVISION={rev}"));
 }
 
 fn git_output(args: &[&str]) -> Option<String> {
@@ -54,7 +61,7 @@ fn git_output(args: &[&str]) -> Option<String> {
 }
 
 fn add_build_unix_ms() {
-    println!("cargo:rerun-if-env-changed=LOCATE_GIT_PROJECTS_BUILD_UNIX_MS");
+    cargo_line("cargo:rerun-if-env-changed=LOCATE_GIT_PROJECTS_BUILD_UNIX_MS");
     let build_unix_ms = std::env::var("LOCATE_GIT_PROJECTS_BUILD_UNIX_MS").unwrap_or_else(|_| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -63,5 +70,5 @@ fn add_build_unix_ms() {
             .to_string()
     });
 
-    println!("cargo:rustc-env=BUILD_UNIX_MS={build_unix_ms}");
+    cargo_line(&format!("cargo:rustc-env=BUILD_UNIX_MS={build_unix_ms}"));
 }

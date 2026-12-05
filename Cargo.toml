@@ -17,19 +17,21 @@ chrono = "0.4"
 color-eyre = "0.6.5"
 eyre = "0.6.12"
 tracing = "0.1.41"
-tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 tracing-tracy = { version = "0.11", optional = true, default-features = false, features = ["enable", "system-tracing", "context-switch-tracing", "sampling", "code-transfer", "callstack-inlines", "only-localhost"] }
 directories-next = "2"
 tokio = { version = "1.49.0", features = ["full"] }
-teamy-cancellation = "=0.2.0"
-facet = "=0.46.5"
-facet-json = "=0.46.1"
-facet-toml = "=0.46.1"
-figue = { package = "teamy-figue", version = "=5.1.0", features = ["arbitrary"] }
+teamy-cancellation = { version = "=0.8.0", features = ["async", "figue", "arbitrary", "io"] }
+teamy-tracing = "=0.2.0"
+facet = { package = "teamy-facet", version = "=0.50.0-rc.7", features = ["uuid", "compact_str", "chrono", "net"] }
+facet-csv = { package = "teamy-facet-csv", version = "=0.50.0-rc.9" }
+facet-json = { package = "teamy-facet-json", version = "=0.50.0-rc.9" }
+facet-pretty = { package = "teamy-facet-pretty", version = "=0.50.0-rc.7" }
+figue = { package = "teamy-figue", version = "=6.0.0-rc.5", features = ["arbitrary"] }
 gix = "0.81.0"
 humantime = "2.2.0"
-open = "5"
-teamy-mft = "0.7.1"
+teamy-mft = { path = "../teamy-mft" }
+toml_edit = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
@@ -55,6 +57,8 @@ unsafe_op_in_unsafe_fn = "warn"
 unused_lifetimes = "warn"
 
 [lints.clippy]
+disallowed_macros = "deny"
+disallowed_methods = "deny"
 cargo = { level = "warn", priority = -1 }
 complexity = { level = "warn", priority = -1 }
 correctness = { level = "warn", priority = -1 }

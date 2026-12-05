@@ -1,6 +1,7 @@
 use arbitrary::Arbitrary;
 use eyre::Result;
 use facet::Facet;
+use std::io::Write;
 
 /// Show the home path.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
@@ -12,7 +13,8 @@ impl HomeShowArgs {
     /// This function does not return any errors.
     #[expect(clippy::unused_async)]
     pub async fn invoke(self) -> Result<()> {
-        println!("{}", crate::paths::APP_HOME.display());
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{}", crate::paths::APP_HOME.display())?;
         Ok(())
     }
 }

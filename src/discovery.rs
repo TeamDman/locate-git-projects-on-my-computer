@@ -9,11 +9,13 @@ use gix::bstr::ByteSlice;
 use gix::traverse::commit::simple::CommitTimeOrder;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
+use teamy_cancellation::CancellationScope;
 use teamy_cancellation::CancellationToken;
 use teamy_mft::query::QueryNeedle;
 use teamy_mft::query::QueryPlan;
@@ -294,12 +296,12 @@ pub struct DiscoveredProject {
     pub ahead_reason: Option<String>,
 }
 
-#[derive(Facet, Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CargoManifest {
     package: Option<CargoPackage>,
 }
 
-#[derive(Facet, Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CargoPackage {
     name: Option<String>,
     repository: Option<CargoStringField>,
@@ -308,22 +310,18 @@ struct CargoPackage {
     authors: Option<CargoStringListField>,
 }
 
-#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkspaceField {
     workspace: bool,
 }
 
-#[derive(Facet, Debug, Clone, PartialEq, Eq)]
-#[repr(u8)]
-#[facet(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CargoStringField {
     Value(String),
     Workspace(WorkspaceField),
 }
 
-#[derive(Facet, Debug, Clone, PartialEq, Eq)]
-#[repr(u8)]
-#[facet(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CargoStringListField {
     Value(Vec<String>),
     Workspace(WorkspaceField),
@@ -394,6 +392,7 @@ struct GitDetailRequirements {
     dirty: RepoStateDetailMode,
     ahead: RepoStateDetailMode,
     upstream: bool,
+    authors: bool,
 }
 
 impl GitDetailRequirements {
@@ -411,12 +410,13 @@ impl GitDetailRequirements {
                 RepoStateDetailMode::Skip
             },
             upstream: config.repo_state.upstream,
+            authors: false,
         }
     }
 
     const fn for_output(config: DiscoveryConfig, already_collected: Self) -> Self {
         Self {
-            activity: config.activity_cutoff.is_none(),
+            activity: config.activity_cutoff.is_none() && !already_collected.activity,
             dirty: if config.repo_state.dirty
                 && !matches!(already_collected.dirty, RepoStateDetailMode::Reason)
             {
@@ -432,11 +432,26 @@ impl GitDetailRequirements {
                 RepoStateDetailMode::Skip
             },
             upstream: false,
+            authors: !already_collected.authors,
         }
     }
 
     const fn is_empty(self) -> bool {
-        !self.activity && !self.dirty.enabled() && !self.ahead.enabled() && !self.upstream
+        !self.activity
+            && !self.dirty.enabled()
+            && !self.ahead.enabled()
+            && !self.upstream
+            && !self.authors
+    }
+
+    const fn none() -> Self {
+        Self {
+            activity: false,
+            dirty: RepoStateDetailMode::Skip,
+            ahead: RepoStateDetailMode::Skip,
+            upstream: false,
+            authors: false,
+        }
     }
 }
 
@@ -452,7 +467,22 @@ impl GitDetailRequirements {
 /// such as when Teamy MFT has no configured sync directory or no readable index
 /// data is available.
 pub async fn discover_projects() -> eyre::Result<Vec<DiscoveredProject>> {
-    discover_projects_with_config(DiscoveryConfig::default(), CancellationToken::new()).await
+    let cancellation_token = CancellationToken::new();
+    let now = SystemTime::now();
+    let records = cancellation_token
+        .cancellable_scope(|cancellation| async move {
+            discover_project_records_with_query(
+                DiscoveryConfig::default(),
+                DiscoveryQuery::default(),
+                &cancellation,
+            )
+            .await
+        })
+        .await?;
+    Ok(records
+        .into_iter()
+        .map(|record| record.into_project_at(now))
+        .collect())
 }
 
 /// Discover source project records on disk with an explicit discovery configuration.
@@ -464,26 +494,58 @@ pub async fn discover_project_records_with_config(
     config: DiscoveryConfig,
     cancellation_token: CancellationToken,
 ) -> eyre::Result<Vec<DiscoveredProjectRecord>> {
-    discover_project_records_with_query(config, DiscoveryQuery::default(), cancellation_token).await
+    cancellation_token
+        .cancellable_scope(|cancellation| async move {
+            discover_project_records_with_query(config, DiscoveryQuery::default(), &cancellation)
+                .await
+        })
+        .await
 }
 
 /// Discover source project records on disk using query-aware enrichment.
 ///
 /// Metadata filters are applied before expensive git repository state checks so
-/// state-only work is done for the smallest known candidate set.
+/// state-only work is done for the smallest known candidate set. Matching
+/// projects are forwarded to the sink as soon as their enrichment completes.
 ///
 /// # Errors
 ///
 /// This function will return an error if candidate discovery or metadata enrichment fails.
-#[expect(
-    clippy::too_many_lines,
-    reason = "The query optimizer orchestration is kept linear so phase ordering is explicit."
-)]
 pub async fn discover_project_records_with_query(
     config: DiscoveryConfig,
     query: DiscoveryQuery,
-    cancellation_token: CancellationToken,
+    cancellation: &CancellationScope,
 ) -> eyre::Result<Vec<DiscoveredProjectRecord>> {
+    let mut records = Vec::new();
+    discover_project_records_with_query_and_sink(config, query, cancellation, true, |record| {
+        records.push(record);
+        Ok(())
+    })
+    .await?;
+    records.sort_by(|left, right| {
+        project_key(&left.project.path_on_disk).cmp(&project_key(&right.project.path_on_disk))
+    });
+    Ok(records)
+}
+
+/// Discover source project records and forward each final record to a sink.
+///
+/// `collect_output_details` controls whether fields that are only needed for
+/// complete records (branch activity for display, deferred git authors) are
+/// gathered. Interactive path streaming can pass `false` to publish matches
+/// without waiting for output-only work.
+///
+/// # Errors
+///
+/// This function will return an error if candidate discovery, metadata
+/// enrichment, or the sink fails.
+pub async fn discover_project_records_with_query_and_sink(
+    config: DiscoveryConfig,
+    query: DiscoveryQuery,
+    cancellation: &CancellationScope,
+    collect_output_details: bool,
+    mut sink: impl FnMut(DiscoveredProjectRecord) -> eyre::Result<()>,
+) -> eyre::Result<()> {
     let mut config = config.sanitized();
     let query_requirements = query.repo_state.requirements();
     config.repo_state.dirty |= query_requirements.dirty;
@@ -504,68 +566,26 @@ pub async fn discover_project_records_with_query(
         upstream_state = config.repo_state.upstream,
     )
     .entered();
-    cancellation_token.bail_if_cancelled()?;
+    cancellation.bail_if_cancelled()?;
 
     let source_selection =
         SourceSelection::resolve(query.cargo_home.as_deref(), query.include_cargo_cache)?;
     let seeds = {
         let _span = info_span!("discover_candidate_paths").entered();
-        discover_candidate_paths(cancellation_token.clone(), &source_selection).await?
+        discover_candidate_paths(cancellation, &source_selection).await?
     };
-    cancellation_token.bail_if_cancelled()?;
-    let mut partials = Vec::with_capacity(seeds.len());
-    let mut join_set = JoinSet::new();
+    cancellation.bail_if_cancelled()?;
+    let seeds = prioritize_seeds_for_metadata_filter(seeds, &query.metadata);
 
-    {
-        let _span = info_span!(
-            "dispatch_enrichment_tasks",
-            seeds = seeds.len(),
-            max_in_flight = config.max_in_flight.unwrap_or(0),
-        )
-        .entered();
-
-        for seed in seeds {
-            cancellation_token.bail_if_cancelled()?;
-            while config
-                .max_in_flight
-                .is_some_and(|max_in_flight| join_set.len() >= max_in_flight)
-            {
-                partials.push(join_next_partial(&mut join_set).await?);
-                cancellation_token.bail_if_cancelled()?;
-            }
-
-            let cancellation_token = cancellation_token.clone();
-            join_set.spawn_blocking(move || enrich_seed(seed, config, &cancellation_token));
-        }
-    }
-
-    {
-        let _span = info_span!("collect_enrichment_results").entered();
-        while !join_set.is_empty() {
-            partials.push(join_next_partial(&mut join_set).await?);
-            cancellation_token.bail_if_cancelled()?;
-        }
-    }
-
-    let mut partials = info_span!(
-        "merge_discovered_project_metadata",
-        partials = partials.len()
+    let ready = collect_metadata_partials(
+        seeds,
+        config,
+        !query.metadata.authors.is_empty(),
+        &query,
+        cancellation,
     )
-    .in_scope(|| merge_partial_projects(partials));
-    cancellation_token.bail_if_cancelled()?;
-
-    if !query.metadata.is_empty() {
-        let _span = info_span!(
-            "apply_metadata_filters",
-            projects = partials.len(),
-            names = query.metadata.names.len(),
-            authors = query.metadata.authors.len(),
-            urls = query.metadata.urls.len(),
-        )
-        .entered();
-        partials.retain(|partial| query.metadata.matches_partial(partial));
-    }
-    cancellation_token.bail_if_cancelled()?;
+    .await?;
+    cancellation.bail_if_cancelled()?;
 
     let filter_detail_mode = if query.metadata.is_empty() {
         RepoStateDetailMode::Boolean
@@ -573,35 +593,64 @@ pub async fn discover_project_records_with_query(
         RepoStateDetailMode::Reason
     };
     let filter_requirements = GitDetailRequirements::for_filter(config, filter_detail_mode);
-    partials = collect_and_merge_git_details(
-        partials,
+    let output_requirements = if collect_output_details {
+        GitDetailRequirements::for_output(config, filter_requirements)
+    } else {
+        GitDetailRequirements::none()
+    };
+
+    let mut emit = |partial: PartialProject| -> eyre::Result<()> {
+        let record = partials_to_records(vec![partial])
+            .pop()
+            .ok_or_else(|| eyre::eyre!("partial project did not produce a record"))?;
+        sink(record)
+    };
+
+    if filter_requirements.is_empty() {
+        if output_requirements.is_empty() {
+            for partial in ready {
+                emit(partial)?;
+            }
+        } else {
+            run_git_detail_phase(ready, config, output_requirements, cancellation, &mut emit)
+                .await?;
+        }
+        return Ok(());
+    }
+
+    let mut survivors = Vec::new();
+    run_git_detail_phase(
+        ready,
         config,
         filter_requirements,
-        cancellation_token.clone(),
+        cancellation,
+        |partial| {
+            if partial_matches_activity_cutoff(&partial, config.activity_cutoff)
+                && query.repo_state.matches_partial(&partial)
+            {
+                survivors.push(partial);
+            }
+            Ok(())
+        },
     )
     .await?;
-    cancellation_token.bail_if_cancelled()?;
+    cancellation.bail_if_cancelled()?;
 
-    if config.activity_cutoff.is_some() {
-        filter_by_activity_cutoff(&mut partials, config.activity_cutoff);
+    if output_requirements.is_empty() {
+        for partial in survivors {
+            emit(partial)?;
+        }
+    } else {
+        run_git_detail_phase(
+            survivors,
+            config,
+            output_requirements,
+            cancellation,
+            &mut emit,
+        )
+        .await?;
     }
-    partials.retain(|partial| query.repo_state.matches_partial(partial));
-    cancellation_token.bail_if_cancelled()?;
-
-    partials = collect_and_merge_git_details(
-        partials,
-        config,
-        GitDetailRequirements::for_output(config, filter_requirements),
-        cancellation_token.clone(),
-    )
-    .await?;
-    cancellation_token.bail_if_cancelled()?;
-
-    Ok(info_span!(
-        "build_discovered_project_records",
-        partials = partials.len()
-    )
-    .in_scope(|| partials_to_records(partials)))
+    Ok(())
 }
 
 // cli[discovery.parallel-candidate-queries]
@@ -628,101 +677,385 @@ pub async fn discover_projects_with_config(
     )
 }
 
-async fn join_next_partial(
-    join_set: &mut JoinSet<eyre::Result<PartialProject>>,
-) -> eyre::Result<PartialProject> {
-    join_set
-        .join_next()
-        .await
-        .ok_or_else(|| eyre::eyre!("enrichment task set unexpectedly empty"))?
-        .wrap_err("discovery enrichment task failed")?
+async fn join_next_task<T: Send + 'static>(
+    join_set: &mut JoinSet<T>,
+    cancellation: &CancellationScope,
+) -> eyre::Result<T> {
+    let next = tokio::select! {
+        next = join_set.join_next() => next,
+        () = cancellation.cancelled() => {
+            join_set.abort_all();
+            cancellation.bail_if_cancelled()?;
+            return Err(eyre::eyre!(
+                "cancellation wait completed without a cancellation request"
+            ));
+        }
+    };
+    next.ok_or_else(|| eyre::eyre!("enrichment task set unexpectedly empty"))?
+        .wrap_err("discovery enrichment task failed")
 }
 
-async fn collect_and_merge_git_details(
-    partials: Vec<PartialProject>,
+fn merge_partial_group(partials: Vec<PartialProject>) -> PartialProject {
+    merge_partial_projects(partials)
+        .into_iter()
+        .next()
+        .expect("a project group always contains at least one partial")
+}
+
+fn seed_project_dir(seed: &DiscoverySeed) -> &Path {
+    let path = match seed {
+        DiscoverySeed::GitDir(path)
+        | DiscoverySeed::GitFile(path)
+        | DiscoverySeed::CargoToml(path) => path,
+    };
+    path.parent().unwrap_or(path)
+}
+
+fn seed_project_key(seed: &DiscoverySeed) -> String {
+    project_key(&path_to_output_string(seed_project_dir(seed)))
+}
+
+/// Keep only seeds that can satisfy a name-only metadata filter.
+///
+/// Directory names are already known from the MFT path, so non-matching Git
+/// markers are never opened. A co-located `Cargo.toml` package name is the only
+/// reason to retain an otherwise non-matching Git marker. Path-name matches are
+/// returned first so the most direct matches are enriched first.
+fn prioritize_seeds_for_metadata_filter(
+    seeds: Vec<DiscoverySeed>,
+    metadata: &ProjectMetadataFilter,
+) -> Vec<DiscoverySeed> {
+    if metadata.names.is_empty() || !metadata.authors.is_empty() || !metadata.urls.is_empty() {
+        return seeds;
+    }
+
+    let cargo_manifests = seeds
+        .iter()
+        .filter_map(|seed| match seed {
+            DiscoverySeed::CargoToml(path) => {
+                path.parent().map(|dir| (dir.to_path_buf(), path.clone()))
+            }
+            DiscoverySeed::GitDir(_) | DiscoverySeed::GitFile(_) => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut package_names = BTreeMap::<PathBuf, Option<String>>::new();
+    let mut path_matched = Vec::new();
+    let mut cargo_matched = Vec::new();
+
+    for seed in seeds {
+        let project_dir = seed_project_dir(&seed).to_path_buf();
+        let dir_name_matches = project_dir
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name_matches_any_filter(name, &metadata.names));
+        match seed {
+            DiscoverySeed::CargoToml(path) => {
+                if dir_name_matches {
+                    path_matched.push(DiscoverySeed::CargoToml(path));
+                } else if cargo_package_name_matches(&path, &metadata.names, &mut package_names) {
+                    cargo_matched.push(DiscoverySeed::CargoToml(path));
+                }
+            }
+            DiscoverySeed::GitDir(path) => {
+                if dir_name_matches {
+                    path_matched.push(DiscoverySeed::GitDir(path));
+                } else if let Some(cargo_toml) = cargo_manifests.get(&project_dir)
+                    && cargo_package_name_matches(cargo_toml, &metadata.names, &mut package_names)
+                {
+                    cargo_matched.push(DiscoverySeed::GitDir(path));
+                }
+            }
+            DiscoverySeed::GitFile(path) => {
+                if dir_name_matches {
+                    path_matched.push(DiscoverySeed::GitFile(path));
+                } else if let Some(cargo_toml) = cargo_manifests.get(&project_dir)
+                    && cargo_package_name_matches(cargo_toml, &metadata.names, &mut package_names)
+                {
+                    cargo_matched.push(DiscoverySeed::GitFile(path));
+                }
+            }
+        }
+    }
+
+    path_matched.extend(cargo_matched);
+    path_matched
+}
+
+fn cargo_package_name_matches(
+    cargo_toml: &Path,
+    names: &[String],
+    package_names: &mut BTreeMap<PathBuf, Option<String>>,
+) -> bool {
+    package_names
+        .entry(cargo_toml.to_path_buf())
+        .or_insert_with(|| read_cargo_package_name(cargo_toml))
+        .as_deref()
+        .is_some_and(|name| name_matches_any_filter(name, names))
+}
+
+async fn collect_metadata_partials(
+    seeds: Vec<DiscoverySeed>,
+    config: DiscoveryConfig,
+    collect_authors: bool,
+    query: &DiscoveryQuery,
+    cancellation: &CancellationScope,
+) -> eyre::Result<Vec<PartialProject>> {
+    let mut pending = BTreeMap::<String, usize>::new();
+    for seed in &seeds {
+        *pending.entry(seed_project_key(seed)).or_default() += 1;
+    }
+    let mut grouped = BTreeMap::<String, Vec<PartialProject>>::new();
+    let mut ready = Vec::new();
+    let mut join_set = JoinSet::new();
+
+    {
+        let _span = info_span!(
+            "dispatch_enrichment_tasks",
+            seeds = seeds.len(),
+            max_in_flight = config.max_in_flight.unwrap_or(0),
+        )
+        .entered();
+
+        for seed in seeds {
+            cancellation.bail_if_cancelled()?;
+            while config
+                .max_in_flight
+                .is_some_and(|max_in_flight| join_set.len() >= max_in_flight)
+            {
+                drain_metadata_task(
+                    &mut join_set,
+                    &mut pending,
+                    &mut grouped,
+                    &mut ready,
+                    query,
+                    cancellation,
+                )
+                .await?;
+            }
+
+            let key = seed_project_key(&seed);
+            let cancellation = cancellation.clone();
+            join_set.spawn_blocking(move || {
+                let result = enrich_seed(seed, config, collect_authors, &cancellation);
+                (key, result)
+            });
+        }
+    }
+
+    {
+        let _span = info_span!("collect_enrichment_results").entered();
+        while !join_set.is_empty() {
+            drain_metadata_task(
+                &mut join_set,
+                &mut pending,
+                &mut grouped,
+                &mut ready,
+                query,
+                cancellation,
+            )
+            .await?;
+        }
+    }
+
+    Ok(ready)
+}
+
+async fn drain_metadata_task(
+    join_set: &mut JoinSet<(String, eyre::Result<PartialProject>)>,
+    pending: &mut BTreeMap<String, usize>,
+    grouped: &mut BTreeMap<String, Vec<PartialProject>>,
+    ready: &mut Vec<PartialProject>,
+    query: &DiscoveryQuery,
+    cancellation: &CancellationScope,
+) -> eyre::Result<()> {
+    let (key, result) = join_next_task(join_set, cancellation).await?;
+    let partial = result?;
+    grouped.entry(key.clone()).or_default().push(partial);
+    let remaining = pending
+        .get_mut(&key)
+        .ok_or_else(|| eyre::eyre!("missing pending seed count for project {key}"))?;
+    *remaining = remaining.saturating_sub(1);
+    if *remaining == 0 {
+        pending.remove(&key);
+        let partials = grouped.remove(&key).unwrap_or_default();
+        let merged = merge_partial_group(partials);
+        if query.metadata.matches_partial(&merged) {
+            ready.push(merged);
+        }
+    }
+    Ok(())
+}
+
+async fn run_git_detail_phase(
+    candidates: Vec<PartialProject>,
     config: DiscoveryConfig,
     requirements: GitDetailRequirements,
-    cancellation_token: CancellationToken,
-) -> eyre::Result<Vec<PartialProject>> {
-    if requirements.is_empty() || partials.is_empty() {
-        return Ok(partials);
+    cancellation: &CancellationScope,
+    mut on_complete: impl FnMut(PartialProject) -> eyre::Result<()>,
+) -> eyre::Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    if requirements.is_empty() {
+        for partial in candidates {
+            on_complete(partial)?;
+        }
+        return Ok(());
     }
 
-    let git_dirs = partials
-        .iter()
-        .flat_map(|partial| partial.git_dirs.iter().cloned())
-        .collect::<BTreeSet<_>>();
-    if git_dirs.is_empty() {
-        return Ok(partials);
-    }
-
-    let mut detail_partials = Vec::with_capacity(git_dirs.len());
+    let mut candidates = candidates
+        .into_iter()
+        .map(|partial| (project_key(&partial.path_on_disk), partial))
+        .collect::<BTreeMap<_, _>>();
+    let mut pending = BTreeMap::<String, usize>::new();
     let mut join_set = JoinSet::new();
+
     {
         let _span = info_span!(
             "dispatch_git_detail_tasks",
-            git_dirs = git_dirs.len(),
+            git_dirs = candidates
+                .values()
+                .map(|partial| partial.git_dirs.len())
+                .sum::<usize>(),
             max_in_flight = config.max_in_flight.unwrap_or(0),
             activity = requirements.activity,
             dirty = requirements.dirty.enabled(),
             ahead = requirements.ahead.enabled(),
             upstream = requirements.upstream,
+            authors = requirements.authors,
         )
         .entered();
 
-        for git_dir in git_dirs {
-            cancellation_token.bail_if_cancelled()?;
-            while config
-                .max_in_flight
-                .is_some_and(|max_in_flight| join_set.len() >= max_in_flight)
-            {
-                detail_partials.push(join_next_partial(&mut join_set).await?);
-                cancellation_token.bail_if_cancelled()?;
+        let keys = candidates.keys().cloned().collect::<Vec<_>>();
+        for key in keys {
+            let has_no_git_dirs = candidates
+                .get(&key)
+                .is_some_and(|partial| partial.git_dirs.is_empty());
+            if has_no_git_dirs {
+                if let Some(partial) = candidates.remove(&key) {
+                    on_complete(partial)?;
+                }
+                continue;
             }
-
-            let cancellation_token = cancellation_token.clone();
-            join_set.spawn_blocking(move || {
-                enrich_git_detail_seed(&git_dir, config, requirements, &cancellation_token)
+            let git_dirs = candidates.get(&key).map_or_else(Vec::new, |partial| {
+                partial.git_dirs.iter().cloned().collect::<Vec<_>>()
             });
+            for git_dir in git_dirs {
+                *pending.entry(key.clone()).or_default() += 1;
+                cancellation.bail_if_cancelled()?;
+                while config
+                    .max_in_flight
+                    .is_some_and(|max_in_flight| join_set.len() >= max_in_flight)
+                {
+                    drain_detail_task(
+                        &mut join_set,
+                        &mut candidates,
+                        &mut pending,
+                        &mut on_complete,
+                        cancellation,
+                    )
+                    .await?;
+                }
+
+                let key = key.clone();
+                let cancellation = cancellation.clone();
+                join_set.spawn_blocking(move || {
+                    let result =
+                        enrich_git_detail_seed(&git_dir, config, requirements, &cancellation);
+                    (key, result)
+                });
+            }
         }
     }
 
     {
         let _span = info_span!("collect_git_detail_results").entered();
         while !join_set.is_empty() {
-            detail_partials.push(join_next_partial(&mut join_set).await?);
-            cancellation_token.bail_if_cancelled()?;
+            drain_detail_task(
+                &mut join_set,
+                &mut candidates,
+                &mut pending,
+                &mut on_complete,
+                cancellation,
+            )
+            .await?;
         }
     }
 
-    Ok(merge_partial_projects(
-        partials.into_iter().chain(detail_partials).collect(),
-    ))
+    Ok(())
+}
+
+async fn drain_detail_task(
+    join_set: &mut JoinSet<(String, eyre::Result<PartialProject>)>,
+    candidates: &mut BTreeMap<String, PartialProject>,
+    pending: &mut BTreeMap<String, usize>,
+    on_complete: &mut impl FnMut(PartialProject) -> eyre::Result<()>,
+    cancellation: &CancellationScope,
+) -> eyre::Result<()> {
+    let (key, result) = join_next_task(join_set, cancellation).await?;
+    let detail = result?;
+    let candidate = candidates
+        .remove(&key)
+        .ok_or_else(|| eyre::eyre!("missing candidate project for git detail result"))?;
+    let merged = merge_partial_group(vec![candidate, detail]);
+    let remaining = pending
+        .get_mut(&key)
+        .ok_or_else(|| eyre::eyre!("missing pending git detail count for project {key}"))?;
+    *remaining = remaining.saturating_sub(1);
+    if *remaining == 0 {
+        pending.remove(&key);
+        on_complete(merged)?;
+    } else {
+        candidates.insert(key, merged);
+    }
+    Ok(())
+}
+
+fn partial_matches_activity_cutoff(
+    partial: &PartialProject,
+    activity_cutoff: Option<SystemTime>,
+) -> bool {
+    let Some(cutoff) = activity_cutoff else {
+        return true;
+    };
+    partial
+        .newest_branch_activity_at
+        .is_some_and(|activity| activity >= cutoff)
 }
 
 // cli[discovery.query-pattern.git]
 // cli[discovery.query-pattern.cargo-toml]
 async fn discover_candidate_paths(
-    cancellation_token: CancellationToken,
+    cancellation: &CancellationScope,
     source_selection: &SourceSelection,
 ) -> eyre::Result<Vec<DiscoverySeed>> {
-    cancellation_token.bail_if_cancelled()?;
-    let git_dirs_task = tokio::task::spawn_blocking(|| {
-        let _span = info_span!("query_git_directories").entered();
-        query_teamy_mft_paths(DiscoveryMarker::GitDir)
-            .wrap_err("failed querying Teamy MFT index for .git directories")
-    });
-    let cargo_tomls_task = tokio::task::spawn_blocking(|| {
-        let _span = info_span!("query_cargo_toml_files").entered();
-        query_teamy_mft_paths(DiscoveryMarker::CargoToml)
-            .wrap_err("failed querying Teamy MFT index for Cargo.toml files")
-    });
+    cancellation.bail_if_cancelled()?;
+    let git_dirs_task = {
+        let cancellation = cancellation.clone();
+        tokio::task::spawn_blocking(move || {
+            let _span = info_span!("query_git_directories").entered();
+            query_teamy_mft_paths(DiscoveryMarker::GitDir, &cancellation)
+                .wrap_err("failed querying Teamy MFT index for .git directories")
+        })
+    };
+    let cargo_tomls_task = {
+        let cancellation = cancellation.clone();
+        tokio::task::spawn_blocking(move || {
+            let _span = info_span!("query_cargo_toml_files").entered();
+            query_teamy_mft_paths(DiscoveryMarker::CargoToml, &cancellation)
+                .wrap_err("failed querying Teamy MFT index for Cargo.toml files")
+        })
+    };
 
-    let (git_dirs, cargo_tomls) = tokio::try_join!(
-        join_query_task(git_dirs_task, ".git directories"),
-        join_query_task(cargo_tomls_task, "Cargo.toml files"),
-    )?;
-    cancellation_token.bail_if_cancelled()?;
+    let (git_dirs, cargo_tomls) = cancellation
+        .cancellable_scope(|_| async {
+            tokio::try_join!(
+                join_query_task(git_dirs_task, ".git directories"),
+                join_query_task(cargo_tomls_task, "Cargo.toml files"),
+            )
+        })
+        .await?;
+    cancellation.bail_if_cancelled()?;
 
     let mut seeds = Vec::with_capacity(git_dirs.len() + cargo_tomls.len());
 
@@ -749,12 +1082,18 @@ async fn discover_candidate_paths(
     Ok(seeds)
 }
 
-fn query_teamy_mft_paths(marker: DiscoveryMarker) -> eyre::Result<Vec<PathBuf>> {
+fn query_teamy_mft_paths(
+    marker: DiscoveryMarker,
+    cancellation: &CancellationScope,
+) -> eyre::Result<Vec<PathBuf>> {
     let query_plan = marker.query_plan();
     query_plan.ensure_selected_profile_allowed()?;
-    QueryRuntime::published_index_only()
-        .collect_rows(query_plan)
-        .map(|rows| rows.into_iter().map(|row| row.path.into()).collect())
+    let mut paths = Vec::new();
+    QueryRuntime::published_index_only().visit_rows(query_plan, cancellation, |row| {
+        paths.push(row.path.into());
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(paths)
 }
 
 async fn join_query_task(
@@ -788,12 +1127,17 @@ fn file_name_equals_ascii(path: &Path, expected: &str) -> bool {
 fn enrich_seed(
     seed: DiscoverySeed,
     config: DiscoveryConfig,
-    cancellation_token: &CancellationToken,
+    collect_authors: bool,
+    cancellation: &CancellationScope,
 ) -> eyre::Result<PartialProject> {
-    cancellation_token.bail_if_cancelled()?;
+    cancellation.bail_if_cancelled()?;
     match seed {
-        DiscoverySeed::GitDir(git_dir) => enrich_git_seed(&git_dir, config, cancellation_token),
-        DiscoverySeed::GitFile(git_file) => enrich_git_seed(&git_file, config, cancellation_token),
+        DiscoverySeed::GitDir(git_dir) => {
+            enrich_git_seed(&git_dir, config, collect_authors, cancellation)
+        }
+        DiscoverySeed::GitFile(git_file) => {
+            enrich_git_seed(&git_file, config, collect_authors, cancellation)
+        }
         DiscoverySeed::CargoToml(cargo_toml) => enrich_cargo_toml_seed(&cargo_toml),
     }
 }
@@ -807,10 +1151,11 @@ fn enrich_seed(
 fn enrich_git_seed(
     git_dir: &Path,
     config: DiscoveryConfig,
-    cancellation_token: &CancellationToken,
+    collect_authors: bool,
+    cancellation: &CancellationScope,
 ) -> eyre::Result<PartialProject> {
     let Some(project_dir) = git_dir.parent() else {
-        eyre::bail!("git directory has no parent: {}", git_dir.display())
+        eyre::bail!("git directory has no parent: {}", git_dir.display());
     };
 
     let mut project = PartialProject {
@@ -840,16 +1185,13 @@ fn enrich_git_seed(
             project
                 .repository_url_hints
                 .extend(project.outlinks.iter().cloned());
-            tracy_scope!(
-                "collect_git_authors",
-                collect_git_authors(
-                    &repository,
-                    &mut project.authors,
-                    config,
-                    cancellation_token,
-                )
-            )?;
-            cancellation_token.bail_if_cancelled()?;
+            if collect_authors {
+                tracy_scope!(
+                    "collect_git_authors",
+                    collect_git_authors(&repository, &mut project.authors, config, cancellation,)
+                )?;
+            }
+            cancellation.bail_if_cancelled()?;
         }
         Err(error) => {
             debug!(path = %project_dir.display(), %error, "failed opening git repository for metadata enrichment");
@@ -864,10 +1206,10 @@ fn enrich_git_detail_seed(
     git_dir: &Path,
     config: DiscoveryConfig,
     requirements: GitDetailRequirements,
-    cancellation_token: &CancellationToken,
+    cancellation: &CancellationScope,
 ) -> eyre::Result<PartialProject> {
     let Some(project_dir) = git_dir.parent() else {
-        eyre::bail!("git directory has no parent: {}", git_dir.display())
+        eyre::bail!("git directory has no parent: {}", git_dir.display());
     };
 
     let mut project = PartialProject {
@@ -884,7 +1226,13 @@ fn enrich_git_detail_seed(
                 project.newest_branch_activity_at =
                     newest_branch_activity_at(&repository, config.activity_cutoff);
             }
-            cancellation_token.bail_if_cancelled()?;
+            cancellation.bail_if_cancelled()?;
+            if requirements.authors {
+                tracy_scope!(
+                    "collect_git_authors",
+                    collect_git_authors(&repository, &mut project.authors, config, cancellation,)
+                )?;
+            }
             {
                 #[cfg(feature = "tracy")]
                 let _span = tracing::debug_span!("collect_repo_state").entered();
@@ -984,7 +1332,7 @@ fn repository_is_dirty(repository: &Repository) -> Option<bool> {
         .into_iter(Vec::new())
         .ok()?;
 
-    Some(iter.any(|item| item.ok().is_some_and(|item| status_item_is_dirty(&item))))
+    Some(iter.any(|item| item.is_ok_and(|item| status_item_is_dirty(&item))))
 }
 
 fn repository_ahead_state(repository: &Repository) -> Option<String> {
@@ -1207,7 +1555,7 @@ fn collect_git_authors(
     repository: &Repository,
     authors: &mut BTreeSet<String>,
     config: DiscoveryConfig,
-    cancellation_token: &CancellationToken,
+    cancellation: &CancellationScope,
 ) -> eyre::Result<()> {
     let Ok(head_commit) = repository.head_commit() else {
         return Ok(());
@@ -1226,12 +1574,12 @@ fn collect_git_authors(
     let mut scanned_commits = 0usize;
 
     while should_continue_author_scan(scanned_commits, started_at, config) {
-        cancellation_token.bail_if_cancelled()?;
+        cancellation.bail_if_cancelled()?;
         let chunk_limit = next_author_scan_chunk_limit(scanned_commits, config);
         let mut scanned_in_chunk = 0usize;
 
         while scanned_in_chunk < chunk_limit {
-            cancellation_token.bail_if_cancelled()?;
+            cancellation.bail_if_cancelled()?;
             let Some(info_result) = rev_walk.next() else {
                 return Ok(());
             };
@@ -1363,7 +1711,7 @@ fn enrich_cargo_toml_seed(cargo_toml_path: &Path) -> eyre::Result<PartialProject
         eyre::bail!(
             "Cargo.toml path has no parent: {}",
             cargo_toml_path.display()
-        )
+        );
     };
 
     let mut project = PartialProject {
@@ -1379,7 +1727,7 @@ fn enrich_cargo_toml_seed(cargo_toml_path: &Path) -> eyre::Result<PartialProject
         path: path_to_output_string(cargo_toml_path),
     });
 
-    match facet_toml::from_str::<CargoManifest>(&contents) {
+    match parse_cargo_manifest(&contents) {
         Ok(manifest) => {
             if let Some(package) = manifest.package {
                 collect_cargo_name_field(package.name.as_deref(), &mut project.names);
@@ -1410,6 +1758,70 @@ fn enrich_cargo_toml_seed(cargo_toml_path: &Path) -> eyre::Result<PartialProject
     }
 
     Ok(project)
+}
+
+fn parse_cargo_manifest(contents: &str) -> eyre::Result<CargoManifest> {
+    let document = contents
+        .parse::<toml_edit::DocumentMut>()
+        .wrap_err("failed parsing Cargo.toml as TOML")?;
+    let Some(package) = document
+        .get("package")
+        .and_then(toml_edit::Item::as_table_like)
+    else {
+        return Ok(CargoManifest::default());
+    };
+    Ok(CargoManifest {
+        package: Some(CargoPackage {
+            name: package
+                .get("name")
+                .and_then(toml_edit::Item::as_str)
+                .map(str::to_owned),
+            repository: parse_cargo_string_field(package.get("repository")),
+            homepage: parse_cargo_string_field(package.get("homepage")),
+            documentation: parse_cargo_string_field(package.get("documentation")),
+            authors: parse_cargo_string_list_field(package.get("authors")),
+        }),
+    })
+}
+
+fn parse_cargo_string_field(item: Option<&toml_edit::Item>) -> Option<CargoStringField> {
+    let item = item?;
+    if let Some(value) = item.as_str() {
+        return Some(CargoStringField::Value(value.to_owned()));
+    }
+    item.as_table_like()
+        .and_then(|table| table.get("workspace"))
+        .and_then(toml_edit::Item::as_bool)
+        .filter(|workspace| *workspace)
+        .map(|_| CargoStringField::Workspace(WorkspaceField { workspace: true }))
+}
+
+fn parse_cargo_string_list_field(item: Option<&toml_edit::Item>) -> Option<CargoStringListField> {
+    let item = item?;
+    if let Some(array) = item.as_array() {
+        return Some(CargoStringListField::Value(
+            array
+                .iter()
+                .filter_map(toml_edit::Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        ));
+    }
+    item.as_table_like()
+        .and_then(|table| table.get("workspace"))
+        .and_then(toml_edit::Item::as_bool)
+        .filter(|workspace| *workspace)
+        .map(|_| CargoStringListField::Workspace(WorkspaceField { workspace: true }))
+}
+
+fn read_cargo_package_name(cargo_toml_path: &Path) -> Option<String> {
+    let contents = std::fs::read_to_string(cargo_toml_path).ok()?;
+    let document = contents.parse::<toml_edit::DocumentMut>().ok()?;
+    document
+        .get("package")?
+        .get("name")?
+        .as_str()
+        .and_then(normalize_non_empty_string)
 }
 
 fn normalize_non_empty_string(value: &str) -> Option<String> {
@@ -1511,7 +1923,7 @@ fn merge_partials(
     activity_cutoff: Option<SystemTime>,
 ) -> Vec<DiscoveredProjectRecord> {
     let mut partials = merge_partial_projects(partials);
-    filter_by_activity_cutoff(&mut partials, activity_cutoff);
+    partials.retain(|partial| partial_matches_activity_cutoff(partial, activity_cutoff));
     partials_to_records(partials)
 }
 
@@ -1549,20 +1961,6 @@ fn merge_partial_projects(partials: Vec<PartialProject>) -> Vec<PartialProject> 
     }
 
     merged.into_values().collect()
-}
-
-fn filter_by_activity_cutoff(
-    partials: &mut Vec<PartialProject>,
-    activity_cutoff: Option<SystemTime>,
-) {
-    let Some(cutoff) = activity_cutoff else {
-        return;
-    };
-    partials.retain(|partial| {
-        partial
-            .newest_branch_activity_at
-            .is_some_and(|activity| activity >= cutoff)
-    });
 }
 
 fn partials_to_records(partials: Vec<PartialProject>) -> Vec<DiscoveredProjectRecord> {
@@ -1626,13 +2024,21 @@ fn contains_any_case_insensitive_substring<'a>(
 }
 
 fn contains_any_name<'a>(values: impl IntoIterator<Item = &'a String>, filters: &[String]) -> bool {
-    let values = values.into_iter().collect::<Vec<_>>();
+    values
+        .into_iter()
+        .any(|value| name_matches_any_filter(value, filters))
+}
+
+pub(crate) fn name_matches_any_filter(name: &str, filters: &[String]) -> bool {
+    let name = normalized_name_for_matching(name);
     filters.iter().any(|filter| {
-        let normalized_filter = normalize_name_for_matching(filter);
-        values
-            .iter()
-            .any(|value| normalize_name_for_matching(value) == normalized_filter)
+        let filter = normalized_name_for_matching(filter.trim());
+        !filter.is_empty() && name.contains(&filter)
     })
+}
+
+fn normalized_name_for_matching(value: &str) -> String {
+    normalize_name_for_matching(value).to_lowercase()
 }
 
 fn normalize_name_for_matching(value: &str) -> String {
@@ -1695,7 +2101,7 @@ mod tests {
 
     #[test]
     fn parses_cargo_manifest_name_repository_and_authors() {
-        let manifest: CargoManifest = facet_toml::from_str(
+        let manifest: CargoManifest = super::parse_cargo_manifest(
             r#"
                 [package]
                 name = "example-repo"
@@ -1738,7 +2144,7 @@ mod tests {
 
     #[test]
     fn parses_workspace_inherited_cargo_manifest_metadata() {
-        let manifest: CargoManifest = facet_toml::from_str(
+        let manifest: CargoManifest = super::parse_cargo_manifest(
             r"
                 [package]
                 repository.workspace = true
@@ -2188,12 +2594,16 @@ mod tests {
                 .query
                 .matches(marker.to_string_lossy().as_ref())
         );
-        let partial = super::enrich_seed(
-            super::DiscoverySeed::GitFile(marker),
-            DiscoveryConfig::default(),
-            &teamy_cancellation::CancellationToken::default(),
-        )
-        .expect("enrich linked worktree");
+        let partial = teamy_cancellation::CancellationToken::new()
+            .with_scope(|cancellation| {
+                super::enrich_seed(
+                    super::DiscoverySeed::GitFile(marker),
+                    DiscoveryConfig::default(),
+                    false,
+                    &cancellation,
+                )
+            })
+            .expect("enrich linked worktree");
         assert!(
             partial
                 .markers
@@ -2230,5 +2640,109 @@ mod tests {
             partial.markers.iter().next().expect("marker").kind,
             crate::catalogue::MarkerKind::CargoManifest
         );
+    }
+
+    #[test]
+    fn name_filters_use_case_insensitive_normalized_substrings() {
+        let filters = vec!["obs".to_owned()];
+        assert!(super::name_matches_any_filter("obs-studio", &filters));
+        assert!(super::name_matches_any_filter("OBS", &filters));
+        assert!(!super::name_matches_any_filter("studio", &filters));
+
+        let filters = vec!["rc-zip".to_owned()];
+        assert!(super::name_matches_any_filter("rc_zip", &filters));
+        assert!(!super::name_matches_any_filter("rczip", &filters));
+    }
+
+    #[test]
+    fn name_only_filter_skips_non_matching_git_directories() {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-fixtures")
+            .join(format!("name-filter-{}-{nonce}", std::process::id()));
+        let obs = root.join("obs-studio");
+        let other = root.join("other-repo");
+        let matching_cargo = root.join("matching-cargo");
+        let nonmatching_cargo = root.join("nonmatching-cargo");
+        for dir in [&obs, &other, &matching_cargo, &nonmatching_cargo] {
+            std::fs::create_dir_all(dir.join(".git")).expect("git directory");
+        }
+        std::fs::write(
+            matching_cargo.join("Cargo.toml"),
+            "[package]\nname = 'obs-tool'\n",
+        )
+        .expect("matching manifest");
+        std::fs::write(
+            nonmatching_cargo.join("Cargo.toml"),
+            "[package]\nname = 'other-tool'\n",
+        )
+        .expect("nonmatching manifest");
+        let seeds = vec![
+            super::DiscoverySeed::GitDir(obs.join(".git")),
+            super::DiscoverySeed::GitDir(other.join(".git")),
+            super::DiscoverySeed::CargoToml(matching_cargo.join("Cargo.toml")),
+            super::DiscoverySeed::GitDir(matching_cargo.join(".git")),
+            super::DiscoverySeed::CargoToml(nonmatching_cargo.join("Cargo.toml")),
+            super::DiscoverySeed::GitDir(nonmatching_cargo.join(".git")),
+        ];
+        let filtered = super::prioritize_seeds_for_metadata_filter(
+            seeds,
+            &super::ProjectMetadataFilter::new(vec!["obs".to_owned()], Vec::new(), Vec::new()),
+        );
+        let paths = filtered
+            .iter()
+            .map(|seed| match seed {
+                super::DiscoverySeed::GitDir(path)
+                | super::DiscoverySeed::GitFile(path)
+                | super::DiscoverySeed::CargoToml(path) => path.clone(),
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(paths.first(), Some(&obs.join(".git")));
+        assert!(paths.contains(&matching_cargo.join("Cargo.toml")));
+        assert!(paths.contains(&matching_cargo.join(".git")));
+        assert!(!paths.contains(&other.join(".git")));
+        assert!(!paths.contains(&nonmatching_cargo.join(".git")));
+        assert!(!paths.contains(&nonmatching_cargo.join("Cargo.toml")));
+    }
+
+    #[tokio::test]
+    async fn cancelled_scope_aborts_pending_enrichment_tasks() {
+        let token = teamy_cancellation::CancellationToken::new();
+        let error = token
+            .cancellable_scope(|scope| async move {
+                let mut join_set = tokio::task::JoinSet::new();
+                join_set.spawn(async { std::future::pending::<()>().await });
+                scope.request_cancel("cancelled during discovery");
+                super::join_next_task(&mut join_set, &scope).await
+            })
+            .await
+            .expect_err("cancelled join should fail");
+
+        assert!(error.to_string().contains("cancelled during discovery"));
+    }
+
+    #[tokio::test]
+    async fn cancellable_writer_stops_after_cancellation() {
+        use std::io::Write;
+        use teamy_cancellation::CancellationErrorExt;
+
+        let token = teamy_cancellation::CancellationToken::new();
+        token
+            .cancellable_scope(|scope| async move {
+                scope.request_cancel("cancelled during output");
+                let mut sink = Vec::new();
+                let mut writer = teamy_cancellation::CancellableWriter::new(&mut sink, &scope);
+                let error = writer
+                    .write_all(b"hello")
+                    .expect_err("write should observe cancellation");
+                assert!(error.is_cancellation());
+                Ok::<(), eyre::Report>(())
+            })
+            .await
+            .expect("scope callback");
     }
 }

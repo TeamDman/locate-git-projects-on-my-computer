@@ -1,8 +1,11 @@
 pub mod facet_shape;
 pub mod global_args;
+pub mod output;
 pub mod source;
 
 use crate::cli::global_args::GlobalArgs;
+use crate::cli::output::CliOutput;
+use crate::cli::output::OutputFormat;
 #[cfg(test)]
 use crate::discovery::DiscoveredProjectRecord;
 use crate::discovery::DiscoveryConfig;
@@ -16,8 +19,10 @@ use facet::Facet;
 use figue::FigueBuiltins;
 use figue::{self as args};
 use source::SourceArgs;
+use std::io::Write;
 use std::time::SystemTime;
-use teamy_cancellation::CancellationToken;
+use teamy_cancellation::CancellableWriter;
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 #[repr(u8)]
@@ -186,53 +191,89 @@ impl Cli {
     /// # Errors
     ///
     /// This function will return an error if the tokio runtime cannot be built or if the command fails.
-    pub fn invoke(mut self, cancellation_token: CancellationToken) -> eyre::Result<()> {
+    pub fn invoke(
+        mut self,
+        cancellation: &CancellationScope,
+        output_is_terminal: bool,
+    ) -> eyre::Result<CliOutput> {
         if let Some(command) = self.command.take() {
-            cancellation_token.bail_if_cancelled()?;
+            cancellation.bail_if_cancelled()?;
             return match command {
-                LocatorCommand::Source(args) => args.invoke(),
+                LocatorCommand::Source(args) => args.invoke(cancellation),
             };
         }
         let discovery_config = self.discovery_config();
         let discovery_query = self.discovery_query();
+        let catalogue_requested = self.catalogue;
+        let requested_format = self.global_args.output_format;
         let source_selection = crate::source_selection::SourceSelection::resolve(
             discovery_query.cargo_home.as_deref(),
             discovery_query.include_cargo_cache,
         )?;
+        let format = if catalogue_requested {
+            requested_format.unwrap_or(OutputFormat::Json)
+        } else {
+            requested_format.unwrap_or(if output_is_terminal {
+                OutputFormat::Text
+            } else {
+                OutputFormat::Json
+            })
+        };
+        let stream_text = format == OutputFormat::Text && !catalogue_requested;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .wrap_err("Failed to build tokio runtime")?;
-        runtime.block_on(async move {
-            cancellation_token.bail_if_cancelled()?;
+        let result = runtime.block_on(cancellation.cancellable_scope(|cancellation| async move {
+            cancellation.bail_if_cancelled()?;
+            if stream_text {
+                let stdout = std::io::stdout();
+                let mut stdout = stdout.lock();
+                let mut writer = CancellableWriter::new(&mut stdout, &cancellation);
+                crate::discovery::discover_project_records_with_query_and_sink(
+                    discovery_config,
+                    discovery_query,
+                    &cancellation,
+                    false,
+                    |record| {
+                        writeln!(writer, "{}", record.project.path_on_disk)
+                            .wrap_err("failed writing discovery result")?;
+                        writer
+                            .flush()
+                            .wrap_err("failed flushing discovery result")?;
+                        Ok(())
+                    },
+                )
+                .await?;
+                return Ok(CliOutput::none());
+            }
             let now = SystemTime::now();
             let records = crate::discovery::discover_project_records_with_query(
                 discovery_config,
                 discovery_query,
-                cancellation_token.clone(),
+                &cancellation,
             )
             .await?;
-            cancellation_token.bail_if_cancelled()?;
-            let json = if self.catalogue {
-                facet_json::to_string_pretty(&crate::catalogue::Catalogue::from_records(
+            cancellation.bail_if_cancelled()?;
+            if catalogue_requested {
+                Ok(CliOutput::facet(crate::catalogue::Catalogue::from_records(
                     records,
                     SystemTime::now(),
                     discovery_config,
                     &source_selection,
-                ))
+                )))
             } else {
                 let projects = records
                     .into_iter()
                     .map(|record| record.into_project_at(now))
                     .collect::<Vec<_>>();
-                facet_json::to_string_pretty(&projects)
+                Ok(CliOutput::facet(projects))
             }
-            .wrap_err("Failed to serialize discovery results as JSON")?;
-            cancellation_token.bail_if_cancelled()?;
-            println!("{json}");
-            eyre::Result::<()>::Ok(())
-        })?;
-        Ok(())
+        }));
+        if cancellation.is_cancelled() {
+            runtime.shutdown_background();
+        }
+        result
     }
 }
 
@@ -298,12 +339,9 @@ fn contains_any_case_insensitive_substring(values: &[String], filters: &[String]
 
 #[cfg(test)]
 fn contains_any_name(values: &[String], filters: &[String]) -> bool {
-    filters.iter().any(|filter| {
-        let normalized_filter = normalize_name_for_matching(filter);
-        values
-            .iter()
-            .any(|value| normalize_name_for_matching(value) == normalized_filter)
-    })
+    values
+        .iter()
+        .any(|value| crate::discovery::name_matches_any_filter(value, filters))
 }
 
 #[cfg(test)]
@@ -518,6 +556,15 @@ mod tests {
         assert!(!contains_any_name(
             &["rczip".to_owned()],
             &["rc_zip".to_owned()]
+        ));
+        assert!(contains_any_name(
+            &["obs-studio".to_owned()],
+            &["obs".to_owned()]
+        ));
+        assert!(contains_any_name(&["OBS".to_owned()], &["obs".to_owned()]));
+        assert!(!contains_any_name(
+            &["studio".to_owned()],
+            &["obs".to_owned()]
         ));
     }
 
