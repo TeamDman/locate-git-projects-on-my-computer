@@ -1,10 +1,12 @@
 #![deny(clippy::disallowed_methods)]
 #![deny(clippy::disallowed_macros)]
 
+pub mod catalogue;
 pub mod cli;
 pub mod discovery;
 pub mod logging_init;
 pub mod paths;
+pub mod source_selection;
 #[cfg(windows)]
 mod windows_startup;
 
@@ -63,10 +65,10 @@ pub fn main() -> eyre::Result<()> {
     };
 
     // Parse command line arguments using figue
-    // unwrap() is figue's intended CLI entry behavior:
-    // it exits with proper codes for --help/--version/completions/parse-errors.
+    // This pinned Figue cohort represents missing required arguments as Help.
+    // Its corrected-usage suggestion distinguishes those errors from explicit help.
     let version = version();
-    let cli: Cli = figue::Driver::new(
+    let outcome = figue::Driver::new(
         figue::builder::<Cli>()
             .expect("schema should be valid")
             .cli(move |cli| cli.args_os(std::env::args_os().skip(1)).strict())
@@ -80,8 +82,19 @@ pub fn main() -> eyre::Result<()> {
             })
             .build(),
     )
-    .run()
-    .unwrap();
+    .run();
+    let cli: Cli = match outcome.into_result() {
+        Ok(output) => output.value,
+        Err(figue::DriverError::Help {
+            text,
+            suggestion: Some(suggestion),
+        }) => {
+            eprintln!("{text}");
+            eprintln!("{}", suggestion.render_pretty());
+            std::process::exit(2);
+        }
+        Err(error) => figue::DriverOutcome::err(error).unwrap(),
+    };
 
     // Initialize logging
     logging_init::init_logging(&cli.global_args, cancellation_token.clone())?;

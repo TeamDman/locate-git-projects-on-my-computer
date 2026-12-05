@@ -1,17 +1,30 @@
 pub mod facet_shape;
 pub mod global_args;
+pub mod source;
 
 use crate::cli::global_args::GlobalArgs;
+#[cfg(test)]
 use crate::discovery::DiscoveredProjectRecord;
 use crate::discovery::DiscoveryConfig;
+use crate::discovery::DiscoveryQuery;
+use crate::discovery::ProjectMetadataFilter;
+use crate::discovery::RepoStateFilter;
 use crate::discovery::RepoStateRequirements;
 use arbitrary::Arbitrary;
 use eyre::Context;
 use facet::Facet;
 use figue::FigueBuiltins;
 use figue::{self as args};
+use source::SourceArgs;
 use std::time::SystemTime;
 use teamy_cancellation::CancellationToken;
+
+#[derive(Facet, Arbitrary, Debug, PartialEq)]
+#[repr(u8)]
+pub enum LocatorCommand {
+    /// Propose source locations without cloning, scanning or moving.
+    Source(SourceArgs),
+}
 
 /// Locate source projects on disk and emit structured discovery results.
 ///
@@ -26,6 +39,9 @@ use teamy_cancellation::CancellationToken;
     reason = "Figue models boolean CLI flags directly as bool fields."
 )]
 pub struct Cli {
+    /// Optional source-planning command. Omit to discover indexed projects.
+    #[facet(args::subcommand)]
+    pub command: Option<LocatorCommand>,
     /// Global arguments (`debug`, `log_filter`, `log_file`, `stop_after`).
     #[facet(flatten)]
     pub global_args: GlobalArgs,
@@ -91,6 +107,18 @@ pub struct Cli {
     #[facet(args::named)]
     pub author_scan_chunk_size: Option<usize>,
 
+    /// Emit a version 1 catalogue with marker origin, topology and explicit coverage unknowns.
+    #[facet(args::named, default)]
+    pub catalogue: bool,
+
+    /// Include indexed projects under the resolved Cargo home (excluded by default).
+    #[facet(args::named, default)]
+    pub include_cargo_cache: bool,
+
+    /// Override Cargo home for this invocation's source selection; otherwise `CARGO_HOME` or `~/.cargo`.
+    #[facet(args::named)]
+    pub cargo_home: Option<String>,
+
     /// Standard CLI options (help, version, completions).
     #[facet(flatten)]
     #[arbitrary(default)]
@@ -101,6 +129,10 @@ impl PartialEq for Cli {
     fn eq(&self, other: &Self) -> bool {
         // Ignore builtins in comparison since FigueBuiltins doesn't implement PartialEq
         self.global_args == other.global_args
+            && self.command == other.command
+            && self.catalogue == other.catalogue
+            && self.include_cargo_cache == other.include_cargo_cache
+            && self.cargo_home == other.cargo_home
             && self.name == other.name
             && self.author == other.author
             && self.url == other.url
@@ -128,19 +160,45 @@ impl Cli {
         )
     }
 
-    fn repo_state_requirements(&self) -> RepoStateRequirements {
-        RepoStateRequirements {
-            dirty: true,
-            ahead: true,
-            upstream: self.no_upstream,
+    fn discovery_query(&self) -> DiscoveryQuery {
+        let mut query = DiscoveryQuery::new(
+            ProjectMetadataFilter::new(self.name.clone(), self.author.clone(), self.url.clone()),
+            self.repo_state_filter(),
+        );
+        query.include_cargo_cache = self.include_cargo_cache;
+        query.cargo_home = self.cargo_home.as_ref().map(std::path::PathBuf::from);
+        query
+    }
+
+    fn repo_state_filter(&self) -> RepoStateFilter {
+        RepoStateFilter {
+            dirty: self.dirty,
+            ahead: self.ahead,
+            ahead_or_dirty: self.ahead_or_dirty,
+            no_upstream: self.no_upstream,
         }
+    }
+
+    fn repo_state_requirements(&self) -> RepoStateRequirements {
+        self.repo_state_filter().requirements()
     }
 
     /// # Errors
     ///
     /// This function will return an error if the tokio runtime cannot be built or if the command fails.
-    pub fn invoke(self, cancellation_token: CancellationToken) -> eyre::Result<()> {
+    pub fn invoke(mut self, cancellation_token: CancellationToken) -> eyre::Result<()> {
+        if let Some(command) = self.command.take() {
+            cancellation_token.bail_if_cancelled()?;
+            return match command {
+                LocatorCommand::Source(args) => args.invoke(),
+            };
+        }
         let discovery_config = self.discovery_config();
+        let discovery_query = self.discovery_query();
+        let source_selection = crate::source_selection::SourceSelection::resolve(
+            discovery_query.cargo_home.as_deref(),
+            discovery_query.include_cargo_cache,
+        )?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -148,19 +206,28 @@ impl Cli {
         runtime.block_on(async move {
             cancellation_token.bail_if_cancelled()?;
             let now = SystemTime::now();
-            let projects = crate::discovery::discover_project_records_with_config(
+            let records = crate::discovery::discover_project_records_with_query(
                 discovery_config,
+                discovery_query,
                 cancellation_token.clone(),
             )
-            .await?
-            .into_iter()
-            .filter(|record| matches_any_filter(record, &self.name, &self.author, &self.url))
-            .filter(|record| matches_repo_state_filters(record, &self))
-            .map(|record| record.into_project_at(now))
-            .collect::<Vec<_>>();
+            .await?;
             cancellation_token.bail_if_cancelled()?;
-            let json = facet_json::to_string_pretty(&projects)
-                .wrap_err("Failed to serialize discovery results as JSON")?;
+            let json = if self.catalogue {
+                facet_json::to_string_pretty(&crate::catalogue::Catalogue::from_records(
+                    records,
+                    SystemTime::now(),
+                    discovery_config,
+                    &source_selection,
+                ))
+            } else {
+                let projects = records
+                    .into_iter()
+                    .map(|record| record.into_project_at(now))
+                    .collect::<Vec<_>>();
+                facet_json::to_string_pretty(&projects)
+            }
+            .wrap_err("Failed to serialize discovery results as JSON")?;
             cancellation_token.bail_if_cancelled()?;
             println!("{json}");
             eyre::Result::<()>::Ok(())
@@ -169,35 +236,30 @@ impl Cli {
     }
 }
 
+#[cfg(test)]
 fn matches_any_filter(
     record: &DiscoveredProjectRecord,
     names: &[String],
     authors: &[String],
     urls: &[String],
 ) -> bool {
-    let has_filters = !(names.is_empty() && authors.is_empty() && urls.is_empty());
-    if !has_filters {
-        return true;
-    }
-
-    contains_any_name(&record.project.names, names)
-        || contains_any_case_insensitive_substring(&record.project.authors, authors)
-        || contains_any(&record.project.outlinks, urls)
+    ProjectMetadataFilter::new(names.to_vec(), authors.to_vec(), urls.to_vec())
+        .matches_record(record)
 }
 
+#[cfg(test)]
 fn matches_repo_state_filters(record: &DiscoveredProjectRecord, cli: &Cli) -> bool {
-    matches_required_bool(cli.dirty, record.project.is_dirty)
-        && matches_required_bool(cli.ahead, record.project.is_ahead)
-        && matches_ahead_or_dirty(cli.ahead_or_dirty, record)
-        && matches_required_bool(cli.no_upstream, record.has_upstream.map(|value| !value))
+    cli.repo_state_filter().matches_record(record)
 }
 
+#[cfg(test)]
 fn matches_ahead_or_dirty(required: bool, record: &DiscoveredProjectRecord) -> bool {
     !required
         || record.project.is_ahead.unwrap_or(false)
         || record.project.is_dirty.unwrap_or(false)
 }
 
+#[cfg(test)]
 fn matches_required_bool(required: bool, value: Option<bool>) -> bool {
     !required || value.unwrap_or(false)
 }
@@ -213,11 +275,13 @@ fn activity_cutoff_from_now(value: Option<&str>, now: SystemTime) -> Option<Syst
         .and_then(|duration| now.checked_sub(duration))
 }
 
+#[cfg(test)]
 fn contains_any(values: &[String], filters: &[String]) -> bool {
     filters.iter().any(|filter| values.contains(filter))
 }
 
 // cli[command.surface.author-filter-case-insensitive-substring]
+#[cfg(test)]
 fn contains_any_case_insensitive_substring(values: &[String], filters: &[String]) -> bool {
     filters
         .iter()
@@ -232,6 +296,7 @@ fn contains_any_case_insensitive_substring(values: &[String], filters: &[String]
         })
 }
 
+#[cfg(test)]
 fn contains_any_name(values: &[String], filters: &[String]) -> bool {
     filters.iter().any(|filter| {
         let normalized_filter = normalize_name_for_matching(filter);
@@ -241,6 +306,7 @@ fn contains_any_name(values: &[String], filters: &[String]) -> bool {
     })
 }
 
+#[cfg(test)]
 fn normalize_name_for_matching(value: &str) -> String {
     value
         .chars()
@@ -266,6 +332,7 @@ mod tests {
     use crate::cli::global_args::GlobalArgs;
     use crate::discovery::DiscoveredProject;
     use crate::discovery::DiscoveredProjectRecord;
+    use crate::discovery::RepoStateRequirements;
     use std::time::Duration;
     use std::time::SystemTime;
 
@@ -371,6 +438,48 @@ mod tests {
     }
 
     #[test]
+    fn repo_state_requirements_only_request_needed_state() {
+        let cli = sample_cli();
+        assert_eq!(
+            cli.repo_state_requirements(),
+            RepoStateRequirements::default()
+        );
+
+        let mut cli = sample_cli();
+        cli.dirty = true;
+        assert_eq!(
+            cli.repo_state_requirements(),
+            RepoStateRequirements {
+                dirty: true,
+                ahead: false,
+                upstream: false,
+            }
+        );
+
+        let mut cli = sample_cli();
+        cli.ahead_or_dirty = true;
+        assert_eq!(
+            cli.repo_state_requirements(),
+            RepoStateRequirements {
+                dirty: true,
+                ahead: true,
+                upstream: false,
+            }
+        );
+
+        let mut cli = sample_cli();
+        cli.no_upstream = true;
+        assert_eq!(
+            cli.repo_state_requirements(),
+            RepoStateRequirements {
+                dirty: false,
+                ahead: false,
+                upstream: true,
+            }
+        );
+    }
+
+    #[test]
     fn contains_any_uses_exact_membership() {
         assert!(contains_any(&["repo".to_owned()], &["repo".to_owned()]));
         assert!(!contains_any(&["repo".to_owned()], &["rep".to_owned()]));
@@ -421,11 +530,11 @@ mod tests {
 
     #[test]
     fn activity_cutoff_parses_humantime_relative_to_now() {
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * 5);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_hours(120);
         let cutoff =
             activity_cutoff_from_now(Some("1day"), now).expect("humantime value should parse");
 
-        assert_eq!(cutoff, now - Duration::from_secs(86_400));
+        assert_eq!(cutoff, now - Duration::from_hours(24));
     }
 
     #[test]
@@ -453,11 +562,16 @@ mod tests {
             },
             newest_branch_activity_at: None,
             has_upstream: None,
+            ..Default::default()
         }
     }
 
     fn sample_cli() -> Cli {
         Cli {
+            command: None,
+            catalogue: false,
+            include_cargo_cache: false,
+            cargo_home: None,
             global_args: GlobalArgs::default(),
             name: Vec::new(),
             author: Vec::new(),
@@ -471,7 +585,7 @@ mod tests {
             author_min_commits: None,
             author_scan_budget_ms: None,
             author_scan_chunk_size: None,
-            builtins: Default::default(),
+            builtins: figue::FigueBuiltins::default(),
         }
     }
 }
