@@ -329,8 +329,7 @@ enum CargoStringListField {
 
 #[derive(Debug, Clone)]
 enum DiscoverySeed {
-    GitDir(PathBuf),
-    GitFile(PathBuf),
+    GitMarker(PathBuf),
     CargoToml(PathBuf),
 }
 
@@ -575,17 +574,6 @@ pub async fn discover_project_records_with_query_and_sink(
         discover_candidate_paths(cancellation, &source_selection).await?
     };
     cancellation.bail_if_cancelled()?;
-    let seeds = prioritize_seeds_for_metadata_filter(seeds, &query.metadata);
-
-    let ready = collect_metadata_partials(
-        seeds,
-        config,
-        !query.metadata.authors.is_empty(),
-        &query,
-        cancellation,
-    )
-    .await?;
-    cancellation.bail_if_cancelled()?;
 
     let filter_detail_mode = if query.metadata.is_empty() {
         RepoStateDetailMode::Boolean
@@ -606,16 +594,91 @@ pub async fn discover_project_records_with_query_and_sink(
         sink(record)
     };
 
-    if filter_requirements.is_empty() {
-        if output_requirements.is_empty() {
-            for partial in ready {
-                emit(partial)?;
-            }
-        } else {
-            run_git_detail_phase(ready, config, output_requirements, cancellation, &mut emit)
-                .await?;
-        }
+    let is_name_only_filter = !query.metadata.names.is_empty()
+        && query.metadata.authors.is_empty()
+        && query.metadata.urls.is_empty();
+
+    if is_name_only_filter {
+        let (path_matched, unmatched_cargo_groups) =
+            split_seeds_for_name_filter(seeds, &query.metadata.names);
+        process_seed_wave(
+            path_matched,
+            config,
+            filter_requirements,
+            output_requirements,
+            &query,
+            cancellation,
+            &mut emit,
+        )
+        .await?;
+        cancellation.bail_if_cancelled()?;
+        process_unmatched_cargo_name_groups(
+            unmatched_cargo_groups,
+            config,
+            filter_requirements,
+            output_requirements,
+            &query,
+            cancellation,
+            &mut emit,
+        )
+        .await?;
         return Ok(());
+    }
+
+    process_seed_wave(
+        seeds,
+        config,
+        filter_requirements,
+        output_requirements,
+        &query,
+        cancellation,
+        &mut emit,
+    )
+    .await
+}
+
+async fn process_seed_wave(
+    seeds: Vec<DiscoverySeed>,
+    config: DiscoveryConfig,
+    filter_requirements: GitDetailRequirements,
+    output_requirements: GitDetailRequirements,
+    query: &DiscoveryQuery,
+    cancellation: &CancellationScope,
+    emit: &mut impl FnMut(PartialProject) -> eyre::Result<()>,
+) -> eyre::Result<()> {
+    if seeds.is_empty() {
+        return Ok(());
+    }
+
+    if filter_requirements.is_empty() && output_requirements.is_empty() {
+        return collect_metadata_partials_with_sink(
+            seeds,
+            config,
+            !query.metadata.authors.is_empty(),
+            query,
+            cancellation,
+            emit,
+        )
+        .await;
+    }
+
+    let mut ready = Vec::new();
+    collect_metadata_partials_with_sink(
+        seeds,
+        config,
+        !query.metadata.authors.is_empty(),
+        query,
+        cancellation,
+        &mut |partial| {
+            ready.push(partial);
+            Ok(())
+        },
+    )
+    .await?;
+    cancellation.bail_if_cancelled()?;
+
+    if filter_requirements.is_empty() {
+        return run_git_detail_phase(ready, config, output_requirements, cancellation, emit).await;
     }
 
     let mut survivors = Vec::new();
@@ -641,14 +704,7 @@ pub async fn discover_project_records_with_query_and_sink(
             emit(partial)?;
         }
     } else {
-        run_git_detail_phase(
-            survivors,
-            config,
-            output_requirements,
-            cancellation,
-            &mut emit,
-        )
-        .await?;
+        run_git_detail_phase(survivors, config, output_requirements, cancellation, emit).await?;
     }
     Ok(())
 }
@@ -704,9 +760,7 @@ fn merge_partial_group(partials: Vec<PartialProject>) -> PartialProject {
 
 fn seed_project_dir(seed: &DiscoverySeed) -> &Path {
     let path = match seed {
-        DiscoverySeed::GitDir(path)
-        | DiscoverySeed::GitFile(path)
-        | DiscoverySeed::CargoToml(path) => path,
+        DiscoverySeed::GitMarker(path) | DiscoverySeed::CargoToml(path) => path,
     };
     path.parent().unwrap_or(path)
 }
@@ -715,12 +769,116 @@ fn seed_project_key(seed: &DiscoverySeed) -> String {
     project_key(&path_to_output_string(seed_project_dir(seed)))
 }
 
-/// Keep only seeds that can satisfy a name-only metadata filter.
+/// Split seeds purely in memory for a name-only metadata filter.
 ///
-/// Directory names are already known from the MFT path, so non-matching Git
-/// markers are never opened. A co-located `Cargo.toml` package name is the only
-/// reason to retain an otherwise non-matching Git marker. Path-name matches are
-/// returned first so the most direct matches are enriched first.
+/// Direct directory-name matches are returned in Wave 1 with zero disk I/O so
+/// interactive streaming emits them immediately. Remaining directories with a
+/// `Cargo.toml` are grouped for parallel, cancellable package-name scanning in
+/// Wave 2; unrelated Git-only directories are dropped immediately.
+fn split_seeds_for_name_filter(
+    seeds: Vec<DiscoverySeed>,
+    names: &[String],
+) -> (Vec<DiscoverySeed>, Vec<(PathBuf, Vec<DiscoverySeed>)>) {
+    let mut path_matched = Vec::new();
+    let mut unmatched_by_dir = BTreeMap::<PathBuf, Vec<DiscoverySeed>>::new();
+    let mut cargo_by_dir = BTreeMap::<PathBuf, PathBuf>::new();
+
+    for seed in seeds {
+        let project_dir = seed_project_dir(&seed).to_path_buf();
+        let dir_name_matches = project_dir
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name_matches_any_filter(name, names));
+        if dir_name_matches {
+            path_matched.push(seed);
+            continue;
+        }
+        if let DiscoverySeed::CargoToml(path) = &seed {
+            cargo_by_dir.insert(project_dir.clone(), path.clone());
+        }
+        unmatched_by_dir.entry(project_dir).or_default().push(seed);
+    }
+
+    let unmatched_cargo_groups = cargo_by_dir
+        .into_iter()
+        .filter_map(|(dir, cargo_toml)| {
+            unmatched_by_dir
+                .remove(&dir)
+                .map(|group_seeds| (cargo_toml, group_seeds))
+        })
+        .collect();
+
+    (path_matched, unmatched_cargo_groups)
+}
+
+async fn process_unmatched_cargo_name_groups(
+    groups: Vec<(PathBuf, Vec<DiscoverySeed>)>,
+    config: DiscoveryConfig,
+    filter_requirements: GitDetailRequirements,
+    output_requirements: GitDetailRequirements,
+    query: &DiscoveryQuery,
+    cancellation: &CancellationScope,
+    emit: &mut impl FnMut(PartialProject) -> eyre::Result<()>,
+) -> eyre::Result<()> {
+    const CARGO_NAME_SCAN_BATCH_SIZE: usize = 64;
+    if groups.is_empty() {
+        return Ok(());
+    }
+
+    let mut join_set = JoinSet::new();
+    let names = query.metadata.names.clone();
+    let max_in_flight = config
+        .max_in_flight
+        .unwrap_or(DEFAULT_ENRICHMENT_MAX_IN_FLIGHT);
+    let mut iter = groups.into_iter();
+    let mut next_batch = || -> Vec<(PathBuf, Vec<DiscoverySeed>)> {
+        iter.by_ref().take(CARGO_NAME_SCAN_BATCH_SIZE).collect()
+    };
+
+    loop {
+        cancellation.bail_if_cancelled()?;
+        while join_set.len() < max_in_flight {
+            let batch = next_batch();
+            if batch.is_empty() {
+                break;
+            }
+            let names = names.clone();
+            let cancellation = cancellation.clone();
+            join_set.spawn_blocking(move || -> eyre::Result<Vec<DiscoverySeed>> {
+                let mut matched = Vec::new();
+                for (cargo_toml, group_seeds) in batch {
+                    cancellation.bail_if_cancelled()?;
+                    if cargo_toml_package_name_matches_fast(&cargo_toml, &names) {
+                        matched.extend(group_seeds);
+                    }
+                }
+                Ok(matched)
+            });
+        }
+
+        if join_set.is_empty() {
+            break;
+        }
+
+        let matched_seeds = join_next_task(&mut join_set, cancellation).await??;
+        if !matched_seeds.is_empty() {
+            process_seed_wave(
+                matched_seeds,
+                config,
+                filter_requirements,
+                output_requirements,
+                query,
+                cancellation,
+                emit,
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
 fn prioritize_seeds_for_metadata_filter(
     seeds: Vec<DiscoverySeed>,
     metadata: &ProjectMetadataFilter,
@@ -729,83 +887,60 @@ fn prioritize_seeds_for_metadata_filter(
         return seeds;
     }
 
-    let cargo_manifests = seeds
-        .iter()
-        .filter_map(|seed| match seed {
-            DiscoverySeed::CargoToml(path) => {
-                path.parent().map(|dir| (dir.to_path_buf(), path.clone()))
-            }
-            DiscoverySeed::GitDir(_) | DiscoverySeed::GitFile(_) => None,
-        })
-        .collect::<BTreeMap<_, _>>();
-    let mut package_names = BTreeMap::<PathBuf, Option<String>>::new();
-    let mut path_matched = Vec::new();
-    let mut cargo_matched = Vec::new();
-
-    for seed in seeds {
-        let project_dir = seed_project_dir(&seed).to_path_buf();
-        let dir_name_matches = project_dir
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|name| name_matches_any_filter(name, &metadata.names));
-        match seed {
-            DiscoverySeed::CargoToml(path) => {
-                if dir_name_matches {
-                    path_matched.push(DiscoverySeed::CargoToml(path));
-                } else if cargo_package_name_matches(&path, &metadata.names, &mut package_names) {
-                    cargo_matched.push(DiscoverySeed::CargoToml(path));
-                }
-            }
-            DiscoverySeed::GitDir(path) => {
-                if dir_name_matches {
-                    path_matched.push(DiscoverySeed::GitDir(path));
-                } else if let Some(cargo_toml) = cargo_manifests.get(&project_dir)
-                    && cargo_package_name_matches(cargo_toml, &metadata.names, &mut package_names)
-                {
-                    cargo_matched.push(DiscoverySeed::GitDir(path));
-                }
-            }
-            DiscoverySeed::GitFile(path) => {
-                if dir_name_matches {
-                    path_matched.push(DiscoverySeed::GitFile(path));
-                } else if let Some(cargo_toml) = cargo_manifests.get(&project_dir)
-                    && cargo_package_name_matches(cargo_toml, &metadata.names, &mut package_names)
-                {
-                    cargo_matched.push(DiscoverySeed::GitFile(path));
-                }
-            }
+    let (mut path_matched, unmatched_cargo_groups) =
+        split_seeds_for_name_filter(seeds, &metadata.names);
+    for (cargo_toml, group_seeds) in unmatched_cargo_groups {
+        if cargo_toml_package_name_matches_fast(&cargo_toml, &metadata.names) {
+            path_matched.extend(group_seeds);
         }
     }
-
-    path_matched.extend(cargo_matched);
     path_matched
 }
 
-fn cargo_package_name_matches(
-    cargo_toml: &Path,
-    names: &[String],
-    package_names: &mut BTreeMap<PathBuf, Option<String>>,
-) -> bool {
-    package_names
-        .entry(cargo_toml.to_path_buf())
-        .or_insert_with(|| read_cargo_package_name(cargo_toml))
+fn cargo_toml_package_name_matches_fast(cargo_toml: &Path, names: &[String]) -> bool {
+    let Ok(contents) = std::fs::read_to_string(cargo_toml) else {
+        return false;
+    };
+    if !names
+        .iter()
+        .any(|needle| contains_ascii_case_insensitive(&contents, needle))
+    {
+        return false;
+    }
+    parse_cargo_package_name(&contents)
         .as_deref()
         .is_some_and(|name| name_matches_any_filter(name, names))
 }
 
-async fn collect_metadata_partials(
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    if needle.is_ascii() {
+        let needle_bytes = needle.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(needle_bytes.len())
+            .any(|window| window.eq_ignore_ascii_case(needle_bytes))
+    } else {
+        haystack.to_lowercase().contains(&needle.to_lowercase())
+    }
+}
+
+async fn collect_metadata_partials_with_sink(
     seeds: Vec<DiscoverySeed>,
     config: DiscoveryConfig,
     collect_authors: bool,
     query: &DiscoveryQuery,
     cancellation: &CancellationScope,
-) -> eyre::Result<Vec<PartialProject>> {
+    on_ready: &mut impl FnMut(PartialProject) -> eyre::Result<()>,
+) -> eyre::Result<()> {
     let mut pending = BTreeMap::<String, usize>::new();
     for seed in &seeds {
         *pending.entry(seed_project_key(seed)).or_default() += 1;
     }
     let mut grouped = BTreeMap::<String, Vec<PartialProject>>::new();
-    let mut ready = Vec::new();
     let mut join_set = JoinSet::new();
 
     {
@@ -826,7 +961,7 @@ async fn collect_metadata_partials(
                     &mut join_set,
                     &mut pending,
                     &mut grouped,
-                    &mut ready,
+                    on_ready,
                     query,
                     cancellation,
                 )
@@ -849,7 +984,7 @@ async fn collect_metadata_partials(
                 &mut join_set,
                 &mut pending,
                 &mut grouped,
-                &mut ready,
+                on_ready,
                 query,
                 cancellation,
             )
@@ -857,20 +992,21 @@ async fn collect_metadata_partials(
         }
     }
 
-    Ok(ready)
+    Ok(())
 }
 
 async fn drain_metadata_task(
-    join_set: &mut JoinSet<(String, eyre::Result<PartialProject>)>,
+    join_set: &mut JoinSet<(String, eyre::Result<Option<PartialProject>>)>,
     pending: &mut BTreeMap<String, usize>,
     grouped: &mut BTreeMap<String, Vec<PartialProject>>,
-    ready: &mut Vec<PartialProject>,
+    on_ready: &mut impl FnMut(PartialProject) -> eyre::Result<()>,
     query: &DiscoveryQuery,
     cancellation: &CancellationScope,
 ) -> eyre::Result<()> {
     let (key, result) = join_next_task(join_set, cancellation).await?;
-    let partial = result?;
-    grouped.entry(key.clone()).or_default().push(partial);
+    if let Some(partial) = result? {
+        grouped.entry(key.clone()).or_default().push(partial);
+    }
     let remaining = pending
         .get_mut(&key)
         .ok_or_else(|| eyre::eyre!("missing pending seed count for project {key}"))?;
@@ -878,9 +1014,11 @@ async fn drain_metadata_task(
     if *remaining == 0 {
         pending.remove(&key);
         let partials = grouped.remove(&key).unwrap_or_default();
-        let merged = merge_partial_group(partials);
-        if query.metadata.matches_partial(&merged) {
-            ready.push(merged);
+        if !partials.is_empty() {
+            let merged = merge_partial_group(partials);
+            if query.metadata.matches_partial(&merged) {
+                on_ready(merged)?;
+            }
         }
     }
     Ok(())
@@ -1060,17 +1198,17 @@ async fn discover_candidate_paths(
     let mut seeds = Vec::with_capacity(git_dirs.len() + cargo_tomls.len());
 
     for git_dir in git_dirs {
-        if source_selection.accepts(&git_dir) {
-            if is_exact_dot_git_directory(&git_dir) {
-                seeds.push(DiscoverySeed::GitDir(git_dir));
-            } else if is_exact_dot_git_file(&git_dir) {
-                seeds.push(DiscoverySeed::GitFile(git_dir));
-            }
+        if file_name_equals_ascii(&git_dir, ".git")
+            && source_selection.accepts_indexed_path(&git_dir)
+        {
+            seeds.push(DiscoverySeed::GitMarker(git_dir));
         }
     }
 
     for cargo_toml in cargo_tomls {
-        if source_selection.accepts(&cargo_toml) && is_exact_cargo_toml_file(&cargo_toml) {
+        if file_name_equals_ascii(&cargo_toml, "Cargo.toml")
+            && source_selection.accepts_indexed_path(&cargo_toml)
+        {
             seeds.push(DiscoverySeed::CargoToml(cargo_toml));
         }
     }
@@ -1129,16 +1267,21 @@ fn enrich_seed(
     config: DiscoveryConfig,
     collect_authors: bool,
     cancellation: &CancellationScope,
-) -> eyre::Result<PartialProject> {
+) -> eyre::Result<Option<PartialProject>> {
     cancellation.bail_if_cancelled()?;
     match seed {
-        DiscoverySeed::GitDir(git_dir) => {
-            enrich_git_seed(&git_dir, config, collect_authors, cancellation)
+        DiscoverySeed::GitMarker(git_dir) => {
+            if !is_exact_dot_git_directory(&git_dir) && !is_exact_dot_git_file(&git_dir) {
+                return Ok(None);
+            }
+            enrich_git_seed(&git_dir, config, collect_authors, cancellation).map(Some)
         }
-        DiscoverySeed::GitFile(git_file) => {
-            enrich_git_seed(&git_file, config, collect_authors, cancellation)
+        DiscoverySeed::CargoToml(cargo_toml) => {
+            if !is_exact_cargo_toml_file(&cargo_toml) {
+                return Ok(None);
+            }
+            enrich_cargo_toml_seed(&cargo_toml).map(Some)
         }
-        DiscoverySeed::CargoToml(cargo_toml) => enrich_cargo_toml_seed(&cargo_toml),
     }
 }
 
@@ -1814,8 +1957,7 @@ fn parse_cargo_string_list_field(item: Option<&toml_edit::Item>) -> Option<Cargo
         .map(|_| CargoStringListField::Workspace(WorkspaceField { workspace: true }))
 }
 
-fn read_cargo_package_name(cargo_toml_path: &Path) -> Option<String> {
-    let contents = std::fs::read_to_string(cargo_toml_path).ok()?;
+fn parse_cargo_package_name(contents: &str) -> Option<String> {
     let document = contents.parse::<toml_edit::DocumentMut>().ok()?;
     document
         .get("package")?
@@ -2597,13 +2739,14 @@ mod tests {
         let partial = teamy_cancellation::CancellationToken::new()
             .with_scope(|cancellation| {
                 super::enrich_seed(
-                    super::DiscoverySeed::GitFile(marker),
+                    super::DiscoverySeed::GitMarker(marker),
                     DiscoveryConfig::default(),
                     false,
                     &cancellation,
                 )
             })
-            .expect("enrich linked worktree");
+            .expect("enrich linked worktree")
+            .expect("linked worktree marker should exist");
         assert!(
             partial
                 .markers
@@ -2681,12 +2824,12 @@ mod tests {
         )
         .expect("nonmatching manifest");
         let seeds = vec![
-            super::DiscoverySeed::GitDir(obs.join(".git")),
-            super::DiscoverySeed::GitDir(other.join(".git")),
+            super::DiscoverySeed::GitMarker(obs.join(".git")),
+            super::DiscoverySeed::GitMarker(other.join(".git")),
             super::DiscoverySeed::CargoToml(matching_cargo.join("Cargo.toml")),
-            super::DiscoverySeed::GitDir(matching_cargo.join(".git")),
+            super::DiscoverySeed::GitMarker(matching_cargo.join(".git")),
             super::DiscoverySeed::CargoToml(nonmatching_cargo.join("Cargo.toml")),
-            super::DiscoverySeed::GitDir(nonmatching_cargo.join(".git")),
+            super::DiscoverySeed::GitMarker(nonmatching_cargo.join(".git")),
         ];
         let filtered = super::prioritize_seeds_for_metadata_filter(
             seeds,
@@ -2695,9 +2838,9 @@ mod tests {
         let paths = filtered
             .iter()
             .map(|seed| match seed {
-                super::DiscoverySeed::GitDir(path)
-                | super::DiscoverySeed::GitFile(path)
-                | super::DiscoverySeed::CargoToml(path) => path.clone(),
+                super::DiscoverySeed::GitMarker(path) | super::DiscoverySeed::CargoToml(path) => {
+                    path.clone()
+                }
             })
             .collect::<Vec<_>>();
 

@@ -50,22 +50,31 @@ impl SourceSelection {
 
     #[must_use]
     pub fn cache_kind(&self, path: &Path) -> Option<CargoCacheKind> {
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(kind) = self.cache_kind_lexical(path) {
+            return Some(kind);
+        }
+        let canonical = path.canonicalize().ok()?;
+        self.cache_kind_lexical(&canonical)
+    }
+
+    /// Classify a path purely from its lexical spelling against the configured
+    /// and canonicalized Cargo home roots without issuing filesystem syscalls.
+    ///
+    /// Suitable for MFT-indexed physical NTFS paths where `self.cargo_home` is
+    /// already canonicalized at startup.
+    #[must_use]
+    pub fn cache_kind_lexical(&self, path: &Path) -> Option<CargoCacheKind> {
         for root in [&self.cargo_home, &self.configured_cargo_home] {
-            for candidate in [canonical.as_path(), path] {
-                if !is_same_or_descendant(candidate, root) {
-                    continue;
-                }
-                return Some(
-                    if is_same_or_descendant(candidate, &root.join("registry/src")) {
-                        CargoCacheKind::RegistrySource
-                    } else if is_same_or_descendant(candidate, &root.join("git/checkouts")) {
-                        CargoCacheKind::GitCheckout
-                    } else {
-                        CargoCacheKind::OtherCargoHomeLocation
-                    },
-                );
+            if !is_same_or_descendant(path, root) {
+                continue;
             }
+            return Some(if is_same_or_descendant(path, &root.join("registry/src")) {
+                CargoCacheKind::RegistrySource
+            } else if is_same_or_descendant(path, &root.join("git/checkouts")) {
+                CargoCacheKind::GitCheckout
+            } else {
+                CargoCacheKind::OtherCargoHomeLocation
+            });
         }
         None
     }
@@ -73,6 +82,11 @@ impl SourceSelection {
     #[must_use]
     pub fn accepts(&self, path: &Path) -> bool {
         self.include_cargo_cache || self.cache_kind(path).is_none()
+    }
+
+    #[must_use]
+    pub fn accepts_indexed_path(&self, path: &Path) -> bool {
+        self.include_cargo_cache || self.cache_kind_lexical(path).is_none()
     }
 }
 
