@@ -3,10 +3,10 @@ pub mod global_args;
 pub mod output;
 pub mod source;
 
+use crate::catalogue::MarkerKind;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::output::CliOutput;
 use crate::cli::output::OutputFormat;
-#[cfg(test)]
 use crate::discovery::DiscoveredProjectRecord;
 use crate::discovery::DiscoveryConfig;
 use crate::discovery::DiscoveryQuery;
@@ -227,6 +227,7 @@ impl Cli {
         let result = runtime.block_on(cancellation.cancellable_scope(|cancellation| async move {
             cancellation.bail_if_cancelled()?;
             if stream_text {
+                let use_color = should_color_text_output(output_is_terminal);
                 let stdout = std::io::stdout();
                 let mut stdout = stdout.lock();
                 let mut writer = CancellableWriter::new(&mut stdout, &cancellation);
@@ -236,8 +237,8 @@ impl Cli {
                     &cancellation,
                     false,
                     |record| {
-                        writeln!(writer, "{}", record.project.path_on_disk)
-                            .wrap_err("failed writing discovery result")?;
+                        let line = format_stream_project_line(&record, use_color);
+                        writeln!(writer, "{line}").wrap_err("failed writing discovery result")?;
                         writer
                             .flush()
                             .wrap_err("failed flushing discovery result")?;
@@ -275,6 +276,41 @@ impl Cli {
         }
         result
     }
+}
+
+const ANSI_CYAN: &str = "\x1b[36m";
+const ANSI_ORANGE: &str = "\x1b[38;5;208m";
+const ANSI_RESET: &str = "\x1b[0m";
+
+fn should_color_text_output(output_is_terminal: bool) -> bool {
+    if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+        return false;
+    }
+    if std::env::var_os("CLICOLOR_FORCE").is_some_and(|value| !value.is_empty() && value != "0") {
+        return true;
+    }
+    output_is_terminal
+}
+
+fn format_stream_project_line(record: &DiscoveredProjectRecord, use_color: bool) -> String {
+    if !use_color {
+        return record.project.path_on_disk.clone();
+    }
+    let has_git = record
+        .markers
+        .iter()
+        .any(|marker| matches!(marker.kind, MarkerKind::GitDirectory | MarkerKind::GitFile));
+    if has_git {
+        return format!("{ANSI_CYAN}{}{ANSI_RESET}", record.project.path_on_disk);
+    }
+    let has_cargo = record
+        .markers
+        .iter()
+        .any(|marker| matches!(marker.kind, MarkerKind::CargoManifest));
+    if has_cargo {
+        return format!("{ANSI_ORANGE}{}{ANSI_RESET}", record.project.path_on_disk);
+    }
+    record.project.path_on_disk.clone()
 }
 
 #[cfg(test)]
@@ -357,16 +393,22 @@ fn normalize_name_for_matching(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::ANSI_CYAN;
+    use super::ANSI_ORANGE;
+    use super::ANSI_RESET;
     use super::Cli;
     use super::activity_cutoff_from_now;
     use super::contains_any;
     use super::contains_any_case_insensitive_substring;
     use super::contains_any_name;
+    use super::format_stream_project_line;
     use super::matches_ahead_or_dirty;
     use super::matches_any_filter;
     use super::matches_repo_state_filters;
     use super::matches_required_bool;
     use super::normalize_name_for_matching;
+    use crate::catalogue::MarkerEvidence;
+    use crate::catalogue::MarkerKind;
     use crate::cli::global_args::GlobalArgs;
     use crate::discovery::DiscoveredProject;
     use crate::discovery::DiscoveredProjectRecord;
@@ -591,6 +633,63 @@ mod tests {
         assert_eq!(activity_cutoff_from_now(Some("   "), now), None);
         assert_eq!(activity_cutoff_from_now(Some("not-a-duration"), now), None);
         assert_eq!(activity_cutoff_from_now(None, now), None);
+    }
+
+    #[test]
+    fn stream_line_colors_git_cyan_and_cargo_only_orange() {
+        let mut git_only = sample_record();
+        git_only.project.path_on_disk = r"D:\Repos\Games\Cursor-Hero".to_owned();
+        git_only.markers.push(MarkerEvidence {
+            kind: MarkerKind::GitDirectory,
+            path: r"D:\Repos\Games\Cursor-Hero\.git".to_owned(),
+        });
+        assert_eq!(
+            format_stream_project_line(&git_only, true),
+            format!(r"{ANSI_CYAN}D:\Repos\Games\Cursor-Hero{ANSI_RESET}")
+        );
+        assert_eq!(
+            format_stream_project_line(&git_only, false),
+            r"D:\Repos\Games\Cursor-Hero"
+        );
+
+        let mut git_and_cargo = git_only.clone();
+        git_and_cargo.markers.push(MarkerEvidence {
+            kind: MarkerKind::CargoManifest,
+            path: r"D:\Repos\Games\Cursor-Hero\Cargo.toml".to_owned(),
+        });
+        assert_eq!(
+            format_stream_project_line(&git_and_cargo, true),
+            format!(r"{ANSI_CYAN}D:\Repos\Games\Cursor-Hero{ANSI_RESET}")
+        );
+
+        let mut git_file = sample_record();
+        git_file.project.path_on_disk = r"D:\Repos\Worktrees\sfm".to_owned();
+        git_file.markers.push(MarkerEvidence {
+            kind: MarkerKind::GitFile,
+            path: r"D:\Repos\Worktrees\sfm\.git".to_owned(),
+        });
+        assert_eq!(
+            format_stream_project_line(&git_file, true),
+            format!(r"{ANSI_CYAN}D:\Repos\Worktrees\sfm{ANSI_RESET}")
+        );
+
+        let mut cargo_only = sample_record();
+        cargo_only.project.path_on_disk =
+            r"D:\Repos\Games\Cursor-Hero\crates\sprint_tool_types".to_owned();
+        cargo_only.markers.push(MarkerEvidence {
+            kind: MarkerKind::CargoManifest,
+            path: r"D:\Repos\Games\Cursor-Hero\crates\sprint_tool_types\Cargo.toml".to_owned(),
+        });
+        assert_eq!(
+            format_stream_project_line(&cargo_only, true),
+            format!(
+                r"{ANSI_ORANGE}D:\Repos\Games\Cursor-Hero\crates\sprint_tool_types{ANSI_RESET}"
+            )
+        );
+        assert_eq!(
+            format_stream_project_line(&cargo_only, false),
+            r"D:\Repos\Games\Cursor-Hero\crates\sprint_tool_types"
+        );
     }
 
     fn sample_record() -> DiscoveredProjectRecord {
